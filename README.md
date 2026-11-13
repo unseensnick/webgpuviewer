@@ -1,120 +1,73 @@
-# WebGPUViewer
+# WebGPUViewer (Reikai's fork)
 
-An Android image viewer for comics and manga, drawn with WebGPU through
-[androidx.webgpu](https://developer.android.com/jetpack/androidx/releases/webgpu). It shows pages
-one at a time or as a continuous strip, and keeps them sharp at any zoom.
+An Android image viewer drawn with WebGPU, for comic pages: paged and continuous reading, two-page
+spreads, HDR, tiled rendering of large images and page-turn transitions. This is
+[Reikai](https://github.com/unseensnick/Reikai)'s fork of
+[mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer), which Reikai's high quality
+manga renderer is built on.
 
-## Features
+The fork stays a small set of commits on top of an upstream release, and each change is meant to be
+offered upstream. If upstream takes them all, Reikai goes back to upstream's own artifact.
 
-- **Paged and continuous reading:** horizontal or vertical, left-to-right or right-to-left, with
-  two-page spreads, pinch zoom, double-tap zoom, panning and fling.
-- **Page turn transitions:** slide, stack, flip, page fold, cube, sphere, fade and none.
-- **High-quality tiles:** while the view is still, pages are redrawn in tiles at the resolution on
-  screen, with tile size and pacing adapted to the device. Moving views draw through a fast path.
-- **HDR:** extended-sRGB pages on displays that can show them, gain maps, and PQ/HLG sources;
-  tone mapped on displays that can't.
-- **Filters in WGSL:** image filters run once over each image; tile filters run per tile at the
-  zoom shown. Both take user parameters. See the [shader spec](docs/shader-spec.md).
-- **Custom resampling:** the samplers that enlarge and shrink tiles can be replaced with your own
-  WGSL, Catmull-Rom and box by default.
-- **Colour:** 3D LUTs over page pixels, and post-processing over the whole frame.
-- **Border trimming**, and animated pages.
+## What the fork adds
 
-## Requirements
+On top of upstream 58, as release `58.1.0` (details in [CHANGELOG.md](CHANGELOG.md)):
 
-- Android 8.0 (API 26) or later, on a device with WebGPU support.
-- Jetpack Compose. A View wrapper is included for View-based layouts.
+- **Space between a spread's two pages**, as a share of one page's width. The spread uses spare
+  screen width before its pages shrink, and a single page or a wide page beside a spread keeps the
+  spread pages' height.
+- **A viewport report on any scroll.** The continuous viewer calls `onViewport` whenever its
+  position, zoom or read-through page changed, so a programmatic scroll is reported like a fling.
+- **`ImageViewerState.pageAt`**, the page under a point: a spread's side, nothing in the gap, or
+  the page shown whole, also mid-turn and on the continuous strip.
+- **A memory budget for Compose page captures** (`composeCaptureBudgetBytes`, 64 MiB by default), so
+  a strip of loading or error pages does not hold a full-size capture for every page in reach.
 
-## Installation
+## Branches and releases
 
-The library is published to Maven Central as `ca.mpreg:webgpuviewer`:
+- `master` mirrors upstream and is not built.
+- `reikai` is upstream's release tag plus the fork's commits. Every push builds and tests it.
+- A `v<upstream>.<minor>.<patch>` tag on `reikai` (`v58.1.0`) publishes a GitHub release with the
+  AAR and an ivy descriptor. Upstream's own integer tags (`58`) are never released from here.
+  `scripts/version.sh` derives the version from the tag alone.
 
-```kotlin
-dependencies {
-    implementation("ca.mpreg:webgpuviewer:<version>")
-}
-```
+## Using it
 
-It exposes `androidx.webgpu:webgpu` as an API dependency.
-
-## Usage
-
-Put an `ImageViewer` (or `ImageViewerContinuous` for a scrolling strip) in your layout, and give
-its state a way to fetch pages. Page indexes are relative: 0 is the current page, -1 the one
-before, 1 the one after.
+The artifact keeps upstream's coordinate, `ca.mpreg:webgpuviewer`, so a build swaps the version and
+points that one module at this repository's releases:
 
 ```kotlin
-val state = remember { ImageViewerState() }
-ImageViewer(state = state)
-```
-
-From a View-based layout, use `ImageView` or `ImageViewContinuous`; each has a `state`.
-
-Make an `Image` from decoded pixels, wrap it in a page, and return pages from `fetchPage`:
-
-```kotlin
-val image = Image(pixels, width, height)  // suspend; uploads to the GPU
-
-val page = withContext(WebGpuRenderer.dispatcher) {
-    ImagePage.ImageSingle(image).apply {
-        parent = state
-        x = homeX
-        y = homeY
-        scale = homeScale
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        exclusiveContent {
+            forRepository {
+                ivy("https://github.com/unseensnick/webgpuviewer/releases/download") {
+                    patternLayout {
+                        artifact("v[revision]/[artifact]-[revision].[ext]")
+                        ivy("v[revision]/ivy-[revision].xml")
+                    }
+                    metadataSources { ivyDescriptor() }
+                }
+            }
+            filter { includeModule("ca.mpreg", "webgpuviewer") }
+        }
     }
 }
-
-state.fetchPage = { index -> pages.getOrNull(current + index) }
-state.onPageChange = { direction -> current += direction }
 ```
 
-`Image` also takes HDR input (`hdr`, `hdrHeadroom`, `gainmap`), a background colour, and colours
-to trim from the borders. Pages hold GPU memory: call `cleanup()` on a page once it's no longer
-needed.
-
-### Settings
-
-`ImageViewerState` holds the viewer's options, among them:
-
-| Property | Meaning |
-|---|---|
-| `isVertical`, `isReversed` | Reading direction. |
-| `transition` | The page turn animation, such as `TransitionFlip` or `TransitionCube`. |
-| `imageFilters`, `tileFilters` | Filters, such as `ImageFilterWgsl(source)`. |
-| `upscaler`, `downscaler` | Resampling, such as `Sampler(source, name)`. |
-| `imageLut`, `filters` | A 3D LUT over page pixels; post-processing over the frame. |
-| `enableTiles` | Off draws through the fast path alone: no tiles or filters. |
-| `holdUntilFinal` | Show a still view only once all its tiles are made. |
-| `onTap`, `onLongTap`, `onRenderUnavailable` | Callbacks. |
-
-### Filters and samplers
-
-Filters and samplers are WGSL files; [docs/shader-spec.md](docs/shader-spec.md) describes both
-formats. Check one before giving it to a viewer, so a shader the device rejects fails with its
-message instead of being skipped later:
-
-```kotlin
-val filter = ImageFilterWgsl(source, "Sharpen")  // throws if the file is malformed
-filter.validate()                                // throws if the device rejects it
-filter["strength"] = 0.5f                        // a //!PARAM
-state.tileFilters = listOf(filter)
-
-val sampler = Sampler(source, "Lanczos")
-sampler.validate()
-state.upscaler = sampler.with(mapOf("taps" to 3f))
+```toml
+# gradle/libs.versions.toml
+webgpuviewer = { module = "ca.mpreg:webgpuviewer", version = "58.1.0" }
 ```
 
-A filter instance belongs to one viewer. Samplers are immutable: `with` returns a new one, and
-assigning a different sampler redraws the tiles.
+## Moving to a new upstream release
 
-## Building
-
-```sh
-./gradlew :library:assembleRelease   # the AAR
-./gradlew :library:test              # JVM unit tests
-scripts/test-native.sh               # native code tests, on the host, without a device
-```
+1. Fetch upstream and rebase `reikai`'s own commits onto its new tag.
+2. Run `./gradlew :library:testDebugUnitTest`.
+3. Tag `v<new upstream>.1.0` and push the tag; the release workflow publishes it.
+4. Add the release to [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-[MIT](LICENSE)
+MIT, as upstream. See [LICENSE](LICENSE).
