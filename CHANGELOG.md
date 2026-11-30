@@ -3,6 +3,22 @@
 What each release of this fork adds on top of the upstream release it is built on. Upstream's own
 changes are in [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer).
 
+## [60.1.0] - unreleased
+
+Built on upstream 60. The fork's own changes are as in 58.1.6; upstream 59 and 60 bring:
+
+### Added
+
+- **Samplers take parameters**, as image filters already did: a `//!PARAM` block in a sampler shader,
+  set through `Sampler.with`, with a boolean parameter type, and an enum type whose `//!OPTIONS` line
+  names its values. A host reading a sampler's parameters should handle both new types.
+
+### Fixed
+
+- **Fewer seams between tiles when a sampler reads past its tile's edge.** A sampler declares how far
+  it reads with `//!REACH`, and tiles overlap by that much; the bundled Catmull-Rom and box samplers
+  declare theirs.
+
 ## [58.1.6] - 2026-11-24
 
 Built on upstream 58.
