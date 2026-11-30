@@ -3,7 +3,7 @@
 What each release of this fork adds on top of the upstream release it is built on. Upstream's own
 changes are in [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer).
 
-## [60.1.0] - unreleased
+## [60.1.0] - 2026-11-30
 
 Built on upstream 60. The fork's own changes are as in 58.1.6; upstream 59 and 60 bring:
 
