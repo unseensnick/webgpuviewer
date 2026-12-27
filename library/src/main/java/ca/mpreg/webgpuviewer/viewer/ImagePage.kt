@@ -342,15 +342,25 @@ open class ImagePage {
         override val trimHeight: Int
             get() = image?.let { it.visibleTrim?.height() ?: it.shownHeight } ?: 0
 
+        // Compare the span of the pan bounds in screen pixels, without allocating
+        // the edge and bounds pairs for each grid lookup. Ignore subpixel fit noise.
+        internal fun canPanIn(viewWidth: Int, viewHeight: Int, scale: Float): Boolean {
+            val trimmed = scale >= homeScale
+            return panWidth(trimmed) * scale > viewWidth + 0.5f ||
+                    panHeight(trimmed) * scale > viewHeight - panCutout(trimmed) + 0.5f
+        }
+
+        private fun panTrim(trimmed: Boolean) = if (trimmed) image?.visibleTrim else null
+        internal open fun panWidth(trimmed: Boolean) = (panTrim(trimmed)?.width() ?: width).toFloat()
+        internal open fun panHeight(trimmed: Boolean) = panTrim(trimmed)?.height() ?: height
+
         override fun xEdges(trimmed: Boolean): Pair<Float, Float> {
-            if (!trimmed) return 0f to width.toFloat()
-            val trim = image?.visibleTrim ?: return 0f to width.toFloat()
+            val trim = panTrim(trimmed) ?: return 0f to width.toFloat()
             return trim.left.toFloat() to trim.right.toFloat()
         }
 
         override fun yEdges(trimmed: Boolean): Pair<Int, Int>? {
-            if (!trimmed) return null
-            val trim = image?.visibleTrim ?: return null
+            val trim = panTrim(trimmed) ?: return null
             return trim.top to trim.bottom
         }
 
@@ -1479,26 +1489,49 @@ open class ImagePage {
         /** Rests with the seam on the viewport centre - see [ImagePage.restingX]. */
         override fun restingX(scale: Float): Float = 0f
 
-        override fun yEdges(trimmed: Boolean): Pair<Int, Int>? {
-            if (!trimmed) return null
-            val images = listOfNotNull(leftSingle?.image, rightSingle?.image)
-            if (images.all { it.visibleTrim == null }) return null
-            // An untrimmed side contributes its whole extent, so nothing of it is panned past.
-            val trimTop = images.minOf { it.visibleTrim?.top ?: 0 }
-            val trimBottom = images.maxOf { it.visibleTrim?.bottom ?: it.shownHeight }
-            return trimTop to trimBottom
+        // The pan span includes both full layout widths across the seam.
+        override fun panWidth(trimmed: Boolean) = layoutWidth(left) + layoutWidth(right)
+
+        override fun panHeight(trimmed: Boolean) =
+            verticalTrim(trimmed, { height }) { top, bottom -> bottom - top }
+
+        override fun yEdges(trimmed: Boolean): Pair<Int, Int>? =
+            verticalTrim(trimmed, { null }) { top, bottom -> top to bottom }
+
+        // A lone image sets both edges. Otherwise keep the union, including the full
+        // height of either untrimmed side. Tile sizing and panning need the same span.
+        private inline fun <T> verticalTrim(
+            trimmed: Boolean, fallback: () -> T, bounds: (Int, Int) -> T
+        ): T {
+            if (!trimmed) return fallback()
+            val first = leftSingle?.image ?: rightSingle?.image ?: return fallback()
+            val second = rightSingle?.image ?: first
+            val a = first.visibleTrim
+            val b = second.visibleTrim
+            if (a == null && b == null) return fallback()
+            return bounds(
+                minOf(a?.top ?: 0, b?.top ?: 0),
+                maxOf(a?.bottom ?: first.shownHeight, b?.bottom ?: second.shownHeight)
+            )
         }
 
         /**
          * Each [counted] side fit to its own half independently, since the two can differ in size -
          * unlike [ImagePage]'s default, which fits [width]/[height]'s combined span.
          */
-        override fun halfWidthScale(halfWidth: Float, parentHeight: Float): Float =
+        override fun halfWidthScale(halfWidth: Float, parentHeight: Float): Float {
             // Composed sides alone are half-screen in screen pixels: 1:1, known before they have a size.
-            if (!hasImageSide) 1f else
-            listOfNotNull(left, right).filter { counted(it) && it.width > 0 && it.height > 0 }
-                .minOfOrNull { side -> fitInHalf(side, halfWidth, parentHeight) }
-                ?.coerceAtLeast(0.01f) ?: 0.01f
+            if (!hasImageSide) return 1f
+            // Tile placement consults homeScale every frame. Avoid collecting the sides into lists.
+            fun fit(side: ImagePage?): Float {
+                if (side == null || !counted(side) || side.width <= 0 || side.height <= 0) {
+                    return Float.POSITIVE_INFINITY
+                }
+                return fitInHalf(side, halfWidth, parentHeight)
+            }
+            val scale = minOf(fit(left), fit(right))
+            return if (scale.isFinite()) scale.coerceAtLeast(0.01f) else 0.01f
+        }
 
         /** [side]'s fit in a [halfWidth] half with its share of the gap, as [halfWidthScale] takes it. */
         private fun fitInHalf(side: ImagePage, halfWidth: Float, height: Float): Float {
@@ -2066,6 +2099,9 @@ open class ImagePage {
 
     fun maxX(scale: Float): Float = xBounds(scale).second
 
+    internal fun panCutout(trimmed: Boolean) =
+        if (isHalfWidth && !trimmed) 0f else parent?.cutoutTopPx ?: 0f
+
     /**
      * "Ignore": [xBounds]'s plain collapse-when-it-fits.
      *
@@ -2091,8 +2127,7 @@ open class ImagePage {
             return if (slack) center to center else floor to natMax
         }
 
-        val fullPush =
-            if (isHalfWidth && !trimmed) 0f else parent.cutoutTopPx / (scale * parent.height)
+        val fullPush = panCutout(trimmed) / (scale * parent.height)
         val pushed = natMax + fullPush
 
         if (slack) {

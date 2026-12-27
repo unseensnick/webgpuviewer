@@ -514,8 +514,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     // A fitted image has no offscreen tiles to prefetch. Use the grid's target scale
     // (including a pinned return home), never a transient translation during a page turn.
     private fun pagedLimit(width: Int, height: Int, page: ImagePage.ImageSingle?, scale: Float): Int {
-        val overflow = page == null || page.width * scale > width + 0.5f ||
-                page.height * scale > height + 0.5f
+        val overflow = page == null || page.canPanIn(width, height, scale)
         return fittingSize(availableSide, width, height, prefetch = overflow)
     }
 
@@ -1228,8 +1227,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private val atlas: TileAtlas
         get() = atlasOrNull
             ?: TileAtlas(atlasSide(budgetTiles(), Hdr.frameFormat), Hdr.frameFormat).also { atlasOrNull = it }
-
-
 
     /**
      * Release the grid longest without a draw, to get whole slabs back. Never one on screen: its

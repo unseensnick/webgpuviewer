@@ -1,5 +1,6 @@
 package ca.mpreg.webgpuviewer.viewer
 
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.view.Surface
 import androidx.webgpu.GPUCommandBuffer
@@ -44,9 +45,9 @@ import org.robolectric.annotation.Implements
 @RunWith(RobolectricTestRunner::class)
 class ViewerLifetimeTest {
     // A decoded image with no native textures, so these tests never need an adapter.
-    private fun image(): Image = Image::class.java.getDeclaredConstructor(
+    private fun image(width: Int = 4, height: Int = 4): Image = Image::class.java.getDeclaredConstructor(
         Integer.TYPE, Integer.TYPE, java.lang.Boolean.TYPE, java.lang.Float.TYPE
-    ).apply { isAccessible = true }.newInstance(4, 4, true, 2f)
+    ).apply { isAccessible = true }.newInstance(width, height, true, 2f)
 
     // Fake handles must never cross JNI.
     private fun withDevice(test: suspend CoroutineScope.((Boolean) -> Unit) -> Unit) = runBlocking {
@@ -206,16 +207,11 @@ class ViewerLifetimeTest {
         val fitted = page(1856, 2160)
         val tall = page(1856, 3240)
         val dst = Trace.handle(GPUTexture::class.java)
-        val grids = TileRenderer::class.java.getDeclaredField("pages")
-            .apply { isAccessible = true }.get(tiles) as Map<*, *>
-        fun gridSize(page: ImagePage.ImageSingle): Int {
-            val grid = checkNotNull(grids[page])
-            return grid.javaClass.getDeclaredField("tileSize").apply { isAccessible = true }.getInt(grid)
-        }
+
         fun draw(page: ImagePage.ImageSingle, scale: Float): Int {
             page.scale = scale
             tiles.ensureTiles(page, 1856, 2160)
-            assertEquals(tiles.preferredTileSize, gridSize(page))
+            assertEquals(tiles.preferredTileSize, gridSize(tiles, page))
             return tiles.preferredTileSize
         }
 
@@ -229,16 +225,82 @@ class ViewerLifetimeTest {
             assertEquals(256, draw(fitted, 1f))
             // Fit-width content can pan even at home. A neighbour must keep its own grid.
             tiles.prewarm(tall, dst)
-            assertEquals(128, gridSize(tall))
+            assertEquals(128, gridSize(tiles, tall))
             assertEquals(256, tiles.preferredTileSize)
             assertEquals(128, draw(tall, 1f))
             tiles.prewarm(fitted, dst)
-            assertEquals(256, gridSize(fitted))
+            assertEquals(256, gridSize(tiles, fitted))
             assertEquals(128, tiles.preferredTileSize)
             assertEquals(256, draw(fitted, 1f))
         }
         repeat(6) { tiles.recordTileCost(draw(fitted, 1f), 100_000_000.0) }
         assertEquals(128, draw(fitted, 1f))
+    }
+
+    private fun gridSize(tiles: TileRenderer, page: ImagePage.ImageSingle): Int {
+        val grids = TileRenderer::class.java.getDeclaredField("pages")
+            .apply { isAccessible = true }.get(tiles) as Map<*, *>
+        val grid = checkNotNull(grids[page])
+        return grid.javaClass.getDeclaredField("tileSize").apply { isAccessible = true }.getInt(grid)
+    }
+
+    @Test
+    @Config(instrumentedPackages = ["androidx.webgpu"], shadows = [FoldTexture::class])
+    fun borderZoomUsesThePanBoundsForDrawingAndPrewarming() = hdrTiles { tiles ->
+        val viewer = ImageViewerState().apply {
+            renderer.width = 1856
+            renderer.height = 2160
+        }
+        fun bordered(width: Int, trim: Rect): ImagePage.ImageSingle {
+            val image = image(width, 2360).apply { this.trim = trim }
+            return object : ImagePage.ImageSingle(image) {
+                override val hasUploadedImage = true
+            }.apply { parent = viewer }
+        }
+        val page = bordered(2056, Rect(100, 100, 1956, 2260))
+        val left = bordered(1000, Rect(0, 100, 1000, 2260))
+        val right = bordered(856, Rect(0, 100, 856, 2260))
+        val spread = ImagePage.ImageSpread(left, right).apply {
+            parent = viewer
+            homeScale = 1f
+        }
+        fun checkSize(p: ImagePage.ImageSingle, scale: Float, pannable: Boolean) {
+            p.scale = scale
+            val dx = (p.maxX(scale) - p.minX(scale)) * viewer.width * scale
+            val dy = (p.maxY(scale) - p.minY(scale)) * viewer.height * scale
+            assertEquals(pannable, dx > 0.5f || dy > 0.5f)
+            tiles.ensureTiles(p, viewer.width, viewer.height)
+            assertEquals(if (pannable) 128 else 256, gridSize(tiles, p))
+        }
+
+        assertEquals(1f, page.homeScale, 0f)
+        repeat(16) {
+            tiles.ensureTiles(page, viewer.width, viewer.height)
+            tiles.recordTileCost(tiles.preferredTileSize, 10_000.0)
+        }
+        checkSize(page, 1f, false)
+        checkSize(page, 0.95f, true)
+        checkSize(page, 1.1f, true)
+        page.scale = 1f
+        tiles.prewarm(page, Trace.handle(GPUTexture::class.java))
+        assertEquals(256, gridSize(tiles, page))
+        checkSize(spread, 1f, false)
+        // Individually each trim fits, but the union now needs vertical panning.
+        right.image!!.trim = Rect(0, 150, 856, 2310)
+        checkSize(spread, 1f, true)
+        right.image.trim = null
+        checkSize(spread, 1f, true)
+        // Untrimmed width still spans the seam even when trimming each outer edge would fit.
+        val extra = bordered(1000, Rect(0, 100, 800, 2260))
+        val wide = ImagePage.ImageSpread(left, extra).apply {
+            parent = viewer
+            homeScale = 1f
+        }
+        checkSize(wide, 1f, true)
+        page.homeScale = 1f
+        viewer.displayCutoutTopPx = 90f
+        viewer.avoidCutout = true
+        checkSize(page, 1f, true)
     }
 
     @Test
