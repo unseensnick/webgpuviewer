@@ -35,15 +35,12 @@ class ViewerLifetimeTest {
         Integer.TYPE, Integer.TYPE, java.lang.Boolean.TYPE, java.lang.Float.TYPE
     ).apply { isAccessible = true }.newInstance(4, 4, true, 2f)
 
-    @Test
-    fun queuedWorkCannotReachALostDevice() = runBlocking {
-        // Fake handles never cross JNI. Hold the dispatcher until both calls have queued.
+    // Fake handles must never cross JNI.
+    private fun withDevice(test: suspend CoroutineScope.((Boolean) -> Unit) -> Unit) = runBlocking {
         val renderer = WebGpuRenderer::class.java
         val fields = listOf("instance", "adapter", "device", "initError", "deviceLost")
             .associateWith { renderer.getDeclaredField(it).apply { isAccessible = true } }
         val original = fields.mapValues { it.value.get(null) }
-        val gate = CountDownLatch(1)
-        val executor = WebGpuRenderer.dispatcher
         try {
             for (name in listOf("instance", "adapter", "device")) {
                 val field = fields.getValue(name)
@@ -52,8 +49,20 @@ class ViewerLifetimeTest {
                 field.set(null, ctor.newInstance(1L))
             }
             fields.getValue("initError").set(null, null)
-            fields.getValue("deviceLost").set(null, false)
+            val deviceLost = fields.getValue("deviceLost")
+            deviceLost.set(null, false)
             check(WebGpuRenderer.isAvailable)
+            test { deviceLost.set(null, it) }
+        } finally {
+            fields.forEach { (name, field) -> field.set(null, original[name]) }
+        }
+    }
+
+    @Test
+    fun queuedWorkCannotReachALostDevice() = withDevice { setLost ->
+        val gate = CountDownLatch(1)
+        val executor = WebGpuRenderer.dispatcher
+        try {
             val filter = ImageFilterWgsl(
                 """
                 //!PARAM sharpness
@@ -81,7 +90,7 @@ class ViewerLifetimeTest {
             val locked = async(start = CoroutineStart.UNDISPATCHED) {
                 runCatching { WebGpuRenderer.withContext { calls++ } }.exceptionOrNull()
             }
-            fields.getValue("deviceLost").set(null, true)
+            setLost(true)
             gate.countDown()
             val errors = listOf(uploaded.await(), locked.await())
             assertEquals(0, calls)
@@ -89,7 +98,7 @@ class ViewerLifetimeTest {
             assertEquals(1, updates)
 
             // Enter the dispatcher first, then lose the device while waiting for the mutex.
-            fields.getValue("deviceLost").set(null, false)
+            setLost(false)
             val entered = CompletableDeferred<Unit>()
             val unlock = CompletableDeferred<Unit>()
             val holder = async {
@@ -103,7 +112,7 @@ class ViewerLifetimeTest {
                 runCatching { WebGpuRenderer.withContext { calls++ } }.exceptionOrNull()
             }
             try {
-                WebGpuRenderer.onDispatcher { fields.getValue("deviceLost").set(null, true) }
+                WebGpuRenderer.onDispatcher { setLost(true) }
             } finally {
                 unlock.complete(Unit)
             }
@@ -112,7 +121,6 @@ class ViewerLifetimeTest {
             assertEquals(0, calls)
         } finally {
             gate.countDown()
-            fields.forEach { (name, field) -> field.set(null, original[name]) }
         }
     }
 
@@ -254,19 +262,50 @@ class ViewerLifetimeTest {
         assertEquals(1, released)
     }
 
+    private fun claimCount(): Int {
+        val claims = Hdr::class.java.getDeclaredField("liveHdrClaims").apply { isAccessible = true }
+        return (claims.get(Hdr) as List<*>).size
+    }
+
+    @Test
+    fun resizeAfterSurfaceLossDefersRecoveryToTheNextFrame() = withDevice {
+        val renderer = WebGpuRenderer()
+        val texture = SurfaceTexture(0)
+        val surface = object : Surface(texture) {
+            var checks = 0
+            // Allow the loss check, then stop before acquiring a native window.
+            override fun isValid() = ++checks == 1
+        }
+        val image = image()
+        try {
+            renderer.init(this, surface, 0, 0)
+            Hdr.noteHdrDrawn(image, 2f)
+            assertEquals(FrameResult.Retry, renderer.surfaceLost())
+            renderer.resize(800, 1200)
+            assertEquals(1, surface.checks)
+            assertEquals(1, claimCount())
+            assertEquals(FrameResult.Unavailable, renderer.render { _, _ -> error("No live surface") })
+            assertEquals(2, surface.checks)
+            assertEquals(1, claimCount())
+        } finally {
+            image.releaseHdr()
+            Hdr.resetContent()
+            surface.release()
+            texture.release()
+        }
+    }
+
     @Test
     fun redrawReclaimsLiveImageButCannotReviveAnEvictedOne() {
         val image = image()
-        val claims = Hdr::class.java.getDeclaredField("liveHdrClaims").apply { isAccessible = true }
-        fun count() = (claims.get(Hdr) as List<*>).size
         Hdr.resetContent()
         try {
             Hdr.noteHdrDrawn(image, 2f)
-            assertEquals(1, count())
+            assertEquals(1, claimCount())
             image.releaseHdr()
-            assertEquals(0, count())
+            assertEquals(0, claimCount())
             Hdr.noteHdrDrawn(image, 2f)
-            assertEquals(0, count())
+            assertEquals(0, claimCount())
         } finally {
             Hdr.resetContent()
         }

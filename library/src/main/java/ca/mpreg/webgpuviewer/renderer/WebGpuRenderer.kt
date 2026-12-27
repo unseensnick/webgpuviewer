@@ -347,7 +347,14 @@ class WebGpuRenderer {
         surfaceFailure = null
         this.width = width.coerceIn(0, MAX_SURFACE_DIMENSION)
         this.height = height.coerceIn(0, MAX_SURFACE_DIMENSION)
-        createSurface()
+        onRenderThread {
+            if (!isAvailable || pendingSurface !== surface || this.surface != null) return@onRenderThread
+            // A new viewer starts a session. Replacing its swapchain must keep live HDR images.
+            Hdr.resetContent()
+            if (this.width >= MIN_SURFACE_DIMENSION && this.height >= MIN_SURFACE_DIMENSION) {
+                createSurface()
+            }
+        }
     }
 
     @Synchronized
@@ -359,13 +366,9 @@ class WebGpuRenderer {
         this.width = w
         this.height = h
 
-        if (surface == null) {
-            createSurface()
-        } else {
-            // Not here: [render] holds [mutex] across a suspending draw, so blocking on it from
-            // this thread deadlocks against the frame that owns it.
-            resizePending = true
-        }
+        // A resize can arrive between swapchain loss and retry. Only the next frame may
+        // acquire another native window, under the same lock that released the old one.
+        resizePending = true
     }
 
     /** Dispatches only when not already on the render thread, which would deadlock. */
@@ -377,60 +380,46 @@ class WebGpuRenderer {
         }
     }
 
-    private fun createSurface(recovering: Boolean = false) {
-        if (surface != null) return
+    /** On the render thread, at first attachment or under the frame lock on a retry. */
+    private fun createSurface() {
         val pending = pendingSurface ?: return
-
-        // A transient layout pass can hand over a near-zero size; [resize] picks it up later.
-        if (width < MIN_SURFACE_DIMENSION || height < MIN_SURFACE_DIMENSION) {
-            Log.w("WebGpuRenderer", "surface deferred at undersized ${width}x${height}")
-            return
-        }
-
-        val initSurface = initSurface@{
-            // A cleanup queued first let [pending] go; a surface from it would leak.
-            if (!isAvailable || surface != null || pendingSurface !== pending || !pending.isValid) return@initSurface
-            var created: GPUSurface? = null
-            try {
-                window = windowFromSurface(pending)
-                created = instance.createSurface(
-                    GPUSurfaceDescriptor(
-                        surfaceSourceAndroidNativeWindow = GPUSurfaceSourceAndroidNativeWindow(window)
+        if (!isAvailable || surface != null || !pending.isValid) return
+        var created: GPUSurface? = null
+        try {
+            window = windowFromSurface(pending)
+            created = instance.createSurface(
+                GPUSurfaceDescriptor(
+                    surfaceSourceAndroidNativeWindow = GPUSurfaceSourceAndroidNativeWindow(window)
+                )
+            )
+            created.apply {
+                // Before the first latch, so the swapchain is configured knowing
+                // whether float is even available.
+                Hdr.resolve(this, adapter)
+                Hdr.latchFrameFormat()
+                configure(
+                    GPUSurfaceConfiguration(
+                        device,
+                        this@WebGpuRenderer.width,
+                        this@WebGpuRenderer.height,
+                        Hdr.frameFormat,
+                        TextureUsage.RenderAttachment
                     )
                 )
-                created.apply {
-                    // Before the first latch, so the swapchain is configured knowing
-                    // whether float is even available.
-                    Hdr.resolve(this, adapter)
-                    // Replacing only the GPU surface keeps this viewer's live HDR claims.
-                    if (!recovering) Hdr.resetContent()
-                    Hdr.latchFrameFormat()
-                    configure(
-                        GPUSurfaceConfiguration(
-                            device,
-                            this@WebGpuRenderer.width,
-                            this@WebGpuRenderer.height,
-                            Hdr.frameFormat,
-                            TextureUsage.RenderAttachment
-                        )
-                    )
-                    this@WebGpuRenderer.configuredFormat = Hdr.frameFormat
-                }
-                surfaceFailure = null
-                this@WebGpuRenderer.surface = created
-            } catch (e: Throwable) {
-                try {
-                    if (!deviceLost) created?.close()
-                } finally {
-                    releaseWindow()
-                }
-                if (e is CancellationException || e is Error && e !is OutOfMemoryError) throw e
-                surfaceFailure = "render surface creation failed"
-                Log.e("WebGpuRenderer", "Surface creation failed", e)
+                this@WebGpuRenderer.configuredFormat = Hdr.frameFormat
             }
+            surfaceFailure = null
+            this@WebGpuRenderer.surface = created
+        } catch (e: Throwable) {
+            try {
+                if (!deviceLost) created?.close()
+            } finally {
+                releaseWindow()
+            }
+            if (e is CancellationException || e is Error && e !is OutOfMemoryError) throw e
+            surfaceFailure = "render surface creation failed"
+            Log.e("WebGpuRenderer", "Surface creation failed", e)
         }
-
-        if (recovering) initSurface() else onRenderThread(initSurface)
     }
 
     suspend fun render(fn: suspend (GPUCommandEncoder, GPUTexture) -> Unit): FrameResult {
@@ -448,7 +437,8 @@ class WebGpuRenderer {
             }
             if (surface == null) {
                 if (!hasLiveSurface) return FrameResult.Unavailable
-                createSurface(recovering = true)
+                resizePending = false
+                createSurface()
             }
             val surface = surface ?: return FrameResult.Retry
 
