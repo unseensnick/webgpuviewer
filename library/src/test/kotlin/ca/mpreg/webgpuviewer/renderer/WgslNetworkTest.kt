@@ -57,6 +57,33 @@ fn main() { levels = vec4<f32>(f32(hist[0])); }
         .replace("{}", "{ let l = levels; }")
 
     @Test
+    fun cacheKeysRespectOverridesAndReductionGeometry() {
+        fun key(name: String): String {
+            val shader = pass.replace("@group(0) @binding(0)", "override X: f32 = 0.0;\noverride Y: f32 = 0.0;\n@group(0) @binding(0)")
+            val net = WgslNetwork.parse("//!PARAM $name\n//!DEFAULT 1\n$shader")
+            return net.pipelineKey(net.stages.single(), floatArrayOf(1f))
+        }
+        assertTrue(key("X") != key("Y"))
+        fun signature(size: Int) = WgslNetwork.parse(
+            reduce.replace("//!REDUCE", "//!REDUCE\n//!COMPUTE $size $size") + once + apply
+        ).prepassSignature
+        assertTrue(signature(8) != signature(16))
+    }
+
+    @Test
+    fun atlasStaysWithinPhysicalBudget() {
+        for (hdr in listOf(false, true)) {
+            val format = if (hdr) androidx.webgpu.TextureFormat.RGBA16Float else androidx.webgpu.TextureFormat.RGBA8Unorm
+            for (tiles in 0..1024) {
+                val side = TileRenderer.atlasSide(tiles, format)
+                val bytes = side * side * (if (hdr) 8 else 4)
+                assertTrue(bytes in (16 shl 20)..(64 shl 20))
+                assertEquals(0, side % 512)
+            }
+        }
+    }
+
+    @Test
     fun prepasses() {
         val net = WgslNetwork.parse(reduce + once + apply)
         assertEquals(listOf(WgslNetwork.Pass.Reduce, WgslNetwork.Pass.Once), net.prepasses.map { it.pass })

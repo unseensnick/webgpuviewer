@@ -238,8 +238,16 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         /** FrameParams: snap, dst_size, clip, ts, the atlas's side, texel_ts and shift. */
         private const val FRAME_IMMEDIATE_BYTES = 48
 
-        /** What one [TILE_SIZE] tile costs, and the range the derived cache is held to. */
-        private const val TILE_BYTES = TILE_SIZE * TILE_SIZE * 4
+        private fun pixelBytes(format: Int) = if (format == TextureFormat.RGBA16Float) 8 else 4
+
+        // Square rounding must not cross the byte ceiling, even with eight-byte HDR pixels.
+        internal fun atlasSide(tiles: Int, format: Int): Int {
+            val slabBytes = SLAB_SIZE * SLAB_SIZE * pixelBytes(format)
+            val minSide = ceil(sqrt(MIN_CACHE_BYTES.toDouble() / slabBytes)).toInt()
+            val maxSide = sqrt((MAX_CACHE_BYTES / slabBytes).toDouble()).toInt()
+            val requested = ceil(sqrt(tiles.toDouble()) * TILE_SIZE / SLAB_SIZE).toInt()
+            return requested.coerceIn(minSide, maxSide) * SLAB_SIZE
+        }
         private const val MIN_CACHE_BYTES = 16 * 1024 * 1024
         private const val MAX_CACHE_BYTES = 64 * 1024 * 1024
 
@@ -464,16 +472,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private var viewportWidth = 0
     private var viewportHeight = 0
 
-    // [budgetTiles] when the atlas was built - one fixed allocation, so the budget from then on.
-    private var atlasBudgetTiles = 0
-
-    /** [cacheScreens] screens at [TILE_SIZE], ring included, within the cache byte range. */
     private fun budgetTiles(): Int {
-        if (viewportWidth <= 0 || viewportHeight <= 0) return MIN_CACHE_BYTES / TILE_BYTES
+        if (viewportWidth <= 0 || viewportHeight <= 0) return 0
         val cols = ceil(viewportWidth / TILE_SIZE.toFloat()).toInt() + 2
         val rows = ceil(viewportHeight / TILE_SIZE.toFloat()).toInt() + 2
         return (cols * rows * cacheScreens).toInt()
-            .coerceIn(MIN_CACHE_BYTES / TILE_BYTES, MAX_CACHE_BYTES / TILE_BYTES)
     }
 
     /** GPU time a batch aims at, in ns: by default half a 60 Hz frame. Any thread. */
@@ -1157,16 +1160,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     // can be mid-draw, holding one of the page grids the teardown destroys.
     private val atlas: TileAtlas
         get() = atlasOrNull
-            ?: TileAtlas(atlasSide(), Hdr.frameFormat).also { atlasOrNull = it }
+            ?: TileAtlas(atlasSide(budgetTiles(), Hdr.frameFormat), Hdr.frameFormat).also { atlasOrNull = it }
 
-    /** Square, whole slabs, big enough for [budgetTiles] tiles of [TILE_SIZE]. */
-    private fun atlasSide(): Int {
-        val budget = budgetTiles()
-        atlasBudgetTiles = budget
-        val perSlab = (SLAB_SIZE / TILE_SIZE) * (SLAB_SIZE / TILE_SIZE)
-        val slabs = (budget + perSlab - 1) / perSlab
-        return ceil(sqrt(slabs.toFloat())).toInt().coerceAtLeast(1) * SLAB_SIZE
-    }
 
     private fun newGrid(page: ImagePage.ImageSingle, pageScale: Float) =
         PageTiles(pageScale, page, preferredTileSize)
@@ -3483,11 +3478,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         st.inputsCut = true
     }
 
-    /** What the budgeted tiles come to - the area every tile size is held to, whatever its own. */
-    private val maxTileBytes
-        get() = (if (atlasOrNull != null) atlasBudgetTiles else budgetTiles()).toLong() * TILE_BYTES
+    private val tilePixelBytes get() = pixelBytes(atlasOrNull?.format ?: Hdr.frameFormat)
+    private val maxTileBytes: Long
+        get() {
+            val side = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
+            return side.toLong() * side * tilePixelBytes
+        }
 
-    private fun tileBytes(st: PageTiles) = st.tileSize.toLong() * st.tileSize * 4
+    private fun tileBytes(st: PageTiles) = st.tileSize.toLong() * st.tileSize * tilePixelBytes
 
     /**
      * Evict least-recently-used tiles down to [maxTileBytes], best-effort.

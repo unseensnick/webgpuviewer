@@ -337,14 +337,6 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         if (info(pageScale).active.any { it.readsStores }) resultsKey(images, values) else null
 
     /**
-     * The pre-passes as text, with their stores: another filter with the same, in any file, shares
-     * their results - see [SharedResults].
-     */
-    private val prepassSignature: String = network.prepasses.joinToString("\n//!PASS\n") {
-        "${it.pass} ${it.groupsX} ${it.groupsY}\n${it.code}"
-    } + network.stores.joinToString("\n", "\n//!STORES\n") { "${it.name} ${it.bytes}" }
-
-    /**
      * Each image by identity, content and whether it has tiles yet; then the params the pre-passes
      * use, by name, as another file numbers its own; then the pre-passes.
      */
@@ -352,7 +344,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         images.map { Triple(it, it.contentVersion, hasBaseTiles(it)) },
         network.prepasses.flatMap { it.params }.distinct()
             .map { network.params[it].name to values[it] }.sortedBy { it.first },
-        prepassSignature,
+        network.prepassSignature,
     )
 
     private val storeBytes = network.stores.associate { it.name to it.bytes.toLong() }
@@ -596,7 +588,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         }
         return pipelines.getOrPut(stage) {
             // Only its own, so other passes' changes reuse it.
-            val key = stage.code + stage.params.joinToString("") { "\n//${values[it]}" }
+            val key = network.pipelineKey(stage, values)
             ComputePipelines.acquire(key) { build(stage, values) }
         }.value
     }

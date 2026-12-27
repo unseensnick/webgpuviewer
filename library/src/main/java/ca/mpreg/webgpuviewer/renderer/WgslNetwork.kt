@@ -22,6 +22,15 @@ internal class WgslNetwork(
     val stores: List<Store> = emptyList(),
 ) {
 
+    // Pipeline constants are bound by name. Different files can expose different subsets.
+    fun pipelineKey(stage: Stage, values: FloatArray) =
+        stage.code.length.toString() + ":" + stage.code +
+            stage.params.joinToString("") { "\n//${params[it].name}=${values[it]}" }
+
+    val prepassSignature = prepasses.joinToString("\n//!PASS\n") {
+        "${it.pass} ${it.groupsX} ${it.groupsY} ${it.blockX} ${it.blockY}\n${it.code}"
+    } + stores.joinToString("\n", "\n//!STORES\n") { "${it.name} ${it.bytes} ${it.uniform}" }
+
     enum class Kind { Sampled, Storage, Sampler, Store }
 
     /** [Stage.pass]: per block or tile, over each tile of the image, or once. */

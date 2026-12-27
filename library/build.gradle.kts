@@ -79,9 +79,8 @@ tasks.register("writeIvyDescriptor") {
         .flatMap { it.incoming.resolutionResult.rootComponent }
     val descriptor = layout.buildDirectory.file("outputs/ivy/ivy-$artifactVersion.xml")
     inputs.property("version", artifactVersion)
-    outputs.file(descriptor)
-    doLast {
-        val dependencies = runtime.get().dependencies
+    val resolved = runtime.map { root ->
+        root.dependencies
             .filterIsInstance<ResolvedDependencyResult>()
             .filterNot { dependency ->
                 // A BOM shapes versions but ships no artifact.
@@ -95,6 +94,11 @@ tasks.register("writeIvyDescriptor") {
             .joinToString("\n") {
                 """        <dependency org="${it.group}" name="${it.name}" rev="${it.version}" conf="default->default"/>"""
             }
+    }
+    inputs.property("dependencies", resolved)
+    outputs.file(descriptor)
+    doLast {
+        val dependencies = resolved.get()
         descriptor.get().asFile.apply { parentFile.mkdirs() }.writeText(
             """
             |<?xml version="1.0" encoding="UTF-8"?>
