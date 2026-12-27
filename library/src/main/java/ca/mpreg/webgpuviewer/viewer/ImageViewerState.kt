@@ -27,6 +27,7 @@ import ca.mpreg.webgpuviewer.draw.clear
 import ca.mpreg.webgpuviewer.filter.FilterLut3d
 import ca.mpreg.webgpuviewer.filter.FullscreenFilterChain
 import ca.mpreg.webgpuviewer.filter.Lut3d
+import ca.mpreg.webgpuviewer.renderer.ErrorScopes
 import ca.mpreg.webgpuviewer.renderer.FrameResult
 import ca.mpreg.webgpuviewer.renderer.Hdr
 import ca.mpreg.webgpuviewer.renderer.ImageFilter
@@ -510,6 +511,9 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             drawingFrame = true
             drawing = launch(dispatcher) {
                 try {
+                    // processEvents may report loss synchronously. Pump before either path
+                    // checks availability and starts touching cached textures.
+                    ErrorScopes.pump()
                     if (holdUntilFinal && held(snapshot)) return@launch
                     handleFrameResult(renderer.render { encoder, texture ->
                         renderSnapshot(encoder, texture, snapshot)

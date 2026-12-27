@@ -123,7 +123,14 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
             network.halo(network.stages, changed)
             values = changed
         }
-        WebGpuRenderer.dispatcher.dispatch(EmptyCoroutineContext) { onUpdate?.invoke() }
+        postUpdate()
+    }
+
+    private fun postUpdate() {
+        WebGpuRenderer.dispatcher.dispatch(EmptyCoroutineContext) {
+            // Rebuilding the chain frees cached native textures.
+            if (WebGpuRenderer.isAvailable) onUpdate?.invoke()
+        }
     }
 
     /**
@@ -556,7 +563,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
             Log.w(TAG, "$label cleanup after failure", cleanupError)
         }
         // Deferred: this can be mid-block, and the holder drops everything made with it.
-        WebGpuRenderer.dispatcher.dispatch(EmptyCoroutineContext) { onUpdate?.invoke() }
+        postUpdate()
     }
 
     // Objects of a device that was lost and replaced are dropped, not closed: calling into them

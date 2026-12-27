@@ -1570,7 +1570,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (recording) return
         frame++
         recording = true
-        ErrorScopes.pump()
         imageChain.prune()
 
         val drawnLut = imageLut.applied

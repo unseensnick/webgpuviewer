@@ -3,18 +3,20 @@ package ca.mpreg.webgpuviewer.viewer
 import ca.mpreg.webgpuviewer.renderer.FrameResult
 import ca.mpreg.webgpuviewer.renderer.Hdr
 import ca.mpreg.webgpuviewer.renderer.Image
-import ca.mpreg.webgpuviewer.renderer.presentFrame
+import ca.mpreg.webgpuviewer.renderer.ImageFilterWgsl
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.runBlocking
+import ca.mpreg.webgpuviewer.renderer.presentFrame
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -46,7 +48,26 @@ class ViewerLifetimeTest {
             fields.getValue("initError").set(null, null)
             fields.getValue("deviceLost").set(null, false)
             check(WebGpuRenderer.isAvailable)
+            val filter = ImageFilterWgsl(
+                """
+                //!PARAM sharpness
+                //!DEFAULT 1
+                //!HOOK MAIN
+                //!BIND HOOKED
+                //!COMPUTE 8 8
+                override sharpness: f32;
+                @group(0) @binding(0) var t: texture_2d<f32>;
+                @group(0) @binding(1) var o: texture_storage_2d<rgba16float, write>;
+                @compute @workgroup_size(8, 8)
+                fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
+                """.trimIndent()
+            )
+            var updates = 0
+            filter.onUpdate = { updates++ }
+            filter["sharpness"] = 2f
+            withContext(executor) { assertEquals(1, updates) }
             executor.dispatch(coroutineContext) { gate.await(10, TimeUnit.SECONDS) }
+            filter["sharpness"] = 3f
             var calls = 0
             val uploaded = async(start = CoroutineStart.UNDISPATCHED) {
                 runCatching { WebGpuRenderer.onDispatcher { calls++ } }.exceptionOrNull()
@@ -59,6 +80,7 @@ class ViewerLifetimeTest {
             val errors = listOf(uploaded.await(), locked.await())
             assertEquals(0, calls)
             assertEquals(2, errors.filterIsInstance<IllegalStateException>().size)
+            assertEquals(1, updates)
 
             // Enter the dispatcher first, then lose the device while waiting for the mutex.
             fields.getValue("deviceLost").set(null, false)

@@ -181,7 +181,7 @@ class Mipmap(
     fun release(column: Int, row: Int) {
         val i = row * tilesCols + column
         val flags = allocated ?: return
-        if (!flags[i]) return
+        if (!flags[i] || !WebGpuRenderer.isAvailable) return
         // Destroyed after the queue's work with it completes.
         textureViews[i].close()
         textures[i].destroyAndRelease()
