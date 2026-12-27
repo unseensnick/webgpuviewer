@@ -256,12 +256,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             return cols.toLong() * rows <= across.toLong() * across
         }
 
-        internal fun fittingSize(side: Int, width: Int, height: Int, pages: Int = 1): Int {
-            // Both panning and scrolling expose edges. Prefer a grid with a prefetch
-            // margin, falling back to visible coverage when no grid can afford one.
-            return TILE_SIZES.lastOrNull { fits(side, width, height, it, 1, pages) }
-                ?: TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) }
-                ?: MIN_TILE_SIZE
+        internal fun fittingSize(side: Int, width: Int, height: Int, pages: Int = 1, prefetch: Boolean = true): Int {
+            if (prefetch) {
+                TILE_SIZES.lastOrNull { fits(side, width, height, it, 1, pages) }?.let { return it }
+            }
+            return TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) } ?: MIN_TILE_SIZE
         }
 
         private const val MIN_CACHE_BYTES = 16 * 1024 * 1024
@@ -512,14 +511,30 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private var reservedPages = 0
     private var tileLimit = SLAB_SIZE
 
-    // The reserve can grow for short pages but never shrinks on a scroll. Re-cutting all the
-    // visible grids twice at every boundary discards the sharp tiles just when they are needed.
-    internal fun setViewport(width: Int, height: Int) {
+    // A fitted image has no offscreen tiles to prefetch. Use the grid's target scale
+    // (including a pinned return home), never a transient translation during a page turn.
+    private fun pagedLimit(width: Int, height: Int, page: ImagePage.ImageSingle?, scale: Float): Int {
+        val overflow = page == null || page.width * scale > width + 0.5f ||
+                page.height * scale > height + 0.5f
+        return fittingSize(availableSide, width, height, prefetch = overflow)
+    }
+
+    internal fun setViewport(
+        width: Int, height: Int, page: ImagePage.ImageSingle? = null, scale: Float = 1f
+    ) {
         val resized = width != viewportWidth || height != viewportHeight
         viewportWidth = width
         viewportHeight = height
+        if (continuousPages == 0) {
+            tileLimit = pagedLimit(width, height, page, scale)
+            preferredTileSize = minOf(measuredSize, tileLimit)
+            return
+        }
+
+        // The reserve can grow for short pages but never shrinks on a scroll. Re-cutting all the
+        // visible grids twice at every boundary discards the sharp tiles just when they are needed.
         val side = availableSide
-        val pages = if (continuousPages == 0) 1 else maxOf(2, continuousPages)
+        val pages = maxOf(2, continuousPages)
         val fresh = resized || side != viewportSide || reservedPages == 0
         if (!fresh && pages <= reservedPages) return
         viewportSide = side
@@ -527,10 +542,15 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val limit = fittingSize(side, width, height, pages)
         // Losing the last viable margin must not promote a larger grid while scrolling.
         tileLimit = if (fresh) limit else minOf(tileLimit, limit)
-        if (preferredTileSize > tileLimit) {
-            preferredTileSize = tileLimit
-            climbedFrom = -1
-        }
+        preferredTileSize = minOf(measuredSize, tileLimit)
+    }
+
+    // A temporary zoom ceiling must not forget the size learned on the fitted page.
+    private var measuredSize = MIN_TILE_SIZE
+
+    private fun chooseSize(size: Int) {
+        measuredSize = size
+        preferredTileSize = size
     }
 
     /**
@@ -686,7 +706,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             blockSamples.fill(0)
             blockProbeAttempts.fill(0)
             imageChain.blockSize = BLOCK_SIZE
-            preferredTileSize = MIN_TILE_SIZE
+            chooseSize(MIN_TILE_SIZE)
             invalidate()
         }
     }
@@ -978,7 +998,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (best == current) return
 
         // Grids re-cut on their next draw - see drawCore's invalidation.
-        preferredTileSize = TILE_SIZES[best]
+        chooseSize(TILE_SIZES[best])
         invalidate()
     }
 
@@ -1003,7 +1023,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         climbedFrom = -1
         tileCostNs[i] = 0.0
         tileSamples[i] = 0
-        preferredTileSize = TILE_SIZES[i]
+        chooseSize(TILE_SIZES[i])
         invalidate()
     }
 
@@ -1210,8 +1230,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             ?: TileAtlas(atlasSide(budgetTiles(), Hdr.frameFormat), Hdr.frameFormat).also { atlasOrNull = it }
 
 
-    private fun newGrid(page: ImagePage.ImageSingle, pageScale: Float) =
-        PageTiles(pageScale, page, preferredTileSize)
 
     /**
      * Release the grid longest without a draw, to get whole slabs back. Never one on screen: its
@@ -1859,7 +1877,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val st = pages[page] ?: return null
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
         if (st.contentVersion != versionOf(page) || st.scale != a.pageScale ||
-            st.tileSize != preferredTileSize
+            st.tileSize != minOf(measuredSize, pagedLimit(dst.width, dst.height, page, a.pageScale))
         ) return emptySet()
         val gp = gridPlacement(
             page, dst.width, dst.height, a.anchorX, a.anchorY, 0f, a.pageScale, st.tileSize
@@ -1890,19 +1908,22 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (page.destroyed || !page.highQuality || !enabled) return
         if (!page.hasUploadedImage) return
 
-        setViewport(dst.width, dst.height)
-
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
-        val st = pages.getOrPut(page) { newGrid(page, a.pageScale) }
+        // A neighbour can fit while the active page overflows, or vice versa.
+        if (viewportWidth != dst.width || viewportHeight != dst.height) {
+            setViewport(dst.width, dst.height, page, a.pageScale)
+        }
+        val size = minOf(measuredSize, pagedLimit(dst.width, dst.height, page, a.pageScale))
+        val st = pages.getOrPut(page) { PageTiles(a.pageScale, page, size) }
 
         val version = versionOf(page)
-        if (st.scale != a.pageScale || st.tileSize != preferredTileSize ||
+        if (st.scale != a.pageScale || st.tileSize != size ||
             st.contentVersion != version
         ) {
             releaseTiles(st)
             st.pending.clear()
             st.scale = a.pageScale
-            st.tileSize = preferredTileSize
+            st.tileSize = size
             st.contentVersion = version
             st.atCapacity = false
         }
@@ -2115,9 +2136,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // Unlike drawGridForFullPage, nothing else on this path reports the draw to Hdr.
         page.currentImage?.let { if (it.isHdr) Hdr.noteHdrDrawn(it, it.hdrHeadroom) }
 
-        setViewport(dstWidth, dstHeight)
+        setViewport(dstWidth, dstHeight, page, pageScale)
 
-        val st = pages.getOrPut(page) { newGrid(page, pageScale) }
+        val st = pages.getOrPut(page) { PageTiles(pageScale, page, preferredTileSize) }
 
         if (applyRetainWindow) {
             // getOrPut just moved page to the end of this access-ordered map - trim the front

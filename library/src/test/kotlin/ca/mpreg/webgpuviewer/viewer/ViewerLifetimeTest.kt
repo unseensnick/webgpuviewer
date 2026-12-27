@@ -8,6 +8,7 @@ import androidx.webgpu.GPUInstance
 import androidx.webgpu.GPUQueue
 import androidx.webgpu.GPURequestCallback
 import androidx.webgpu.GPUSurface
+import androidx.webgpu.GPUTexture
 import androidx.webgpu.helper.Util
 import ca.mpreg.webgpuviewer.renderer.FrameResult
 import ca.mpreg.webgpuviewer.renderer.Hdr
@@ -184,6 +185,60 @@ class ViewerLifetimeTest {
         tiles.setViewport(1080, 1920)
         repeat(16) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
         assertEquals(256, tiles.preferredTileSize)
+    }
+
+    @Implements(GPUTexture::class, isInAndroidSdk = false)
+    class FoldTexture {
+        @Implementation
+        fun getWidth() = 1856
+        @Implementation
+        fun getHeight() = 2160
+    }
+
+    @Test
+    @Config(instrumentedPackages = ["androidx.webgpu"], shadows = [FoldTexture::class])
+    fun fittedPagesRecoverTheirLearnedSizeAfterPanning() = hdrTiles { tiles ->
+        fun page(w: Int, h: Int) = object : ImagePage.ImageSingle(null) {
+            override val width = w
+            override val height = h
+            override val hasUploadedImage = true
+        }.apply { homeScale = 1f }
+        val fitted = page(1856, 2160)
+        val tall = page(1856, 3240)
+        val dst = Trace.handle(GPUTexture::class.java)
+        val grids = TileRenderer::class.java.getDeclaredField("pages")
+            .apply { isAccessible = true }.get(tiles) as Map<*, *>
+        fun gridSize(page: ImagePage.ImageSingle): Int {
+            val grid = checkNotNull(grids[page])
+            return grid.javaClass.getDeclaredField("tileSize").apply { isAccessible = true }.getInt(grid)
+        }
+        fun draw(page: ImagePage.ImageSingle, scale: Float): Int {
+            page.scale = scale
+            tiles.ensureTiles(page, 1856, 2160)
+            assertEquals(tiles.preferredTileSize, gridSize(page))
+            return tiles.preferredTileSize
+        }
+
+        assertEquals(128, draw(fitted, 1f))
+        repeat(16) { tiles.recordTileCost(draw(fitted, 1f), 10_000.0) }
+        assertEquals(256, draw(fitted, 1f))
+        repeat(3) {
+            assertEquals(128, draw(fitted, 2f))
+            repeat(8) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+            assertEquals(128, tiles.preferredTileSize)
+            assertEquals(256, draw(fitted, 1f))
+            // Fit-width content can pan even at home. A neighbour must keep its own grid.
+            tiles.prewarm(tall, dst)
+            assertEquals(128, gridSize(tall))
+            assertEquals(256, tiles.preferredTileSize)
+            assertEquals(128, draw(tall, 1f))
+            tiles.prewarm(fitted, dst)
+            assertEquals(256, gridSize(fitted))
+            assertEquals(128, tiles.preferredTileSize)
+            assertEquals(256, draw(fitted, 1f))
+        }
+        repeat(6) { tiles.recordTileCost(draw(fitted, 1f), 100_000_000.0) }
+        assertEquals(128, draw(fitted, 1f))
     }
 
     @Test
