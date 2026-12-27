@@ -78,11 +78,10 @@ import ca.mpreg.webgpuviewer.viewer.ImagePage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
@@ -94,6 +93,9 @@ import kotlin.math.min
 import kotlin.math.round
 import kotlin.math.sqrt
 import kotlin.time.Duration.Companion.milliseconds
+
+/** Never [versionOf] a page: tiles cut with inputs since changed - see [TileRenderer.checkInputs]. */
+private const val INPUTS_CHANGED = Long.MIN_VALUE
 
 /**
  * What a tile's content depends on besides placement: [ImagePage.ImageSingle.contentVersion] and
@@ -234,8 +236,33 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         /** FrameParams: snap, dst_size, clip, ts, the atlas's side, texel_ts and shift. */
         private const val FRAME_IMMEDIATE_BYTES = 48
 
-        /** What one [TILE_SIZE] tile costs, and the range the derived cache is held to. */
-        private const val TILE_BYTES = TILE_SIZE * TILE_SIZE * 4
+        private fun pixelBytes(format: Int) = if (format == TextureFormat.RGBA16Float) 8 else 4
+
+        // Square rounding must not cross the byte ceiling, even with eight-byte HDR pixels.
+        internal fun atlasSide(tiles: Int, format: Int): Int {
+            val slabBytes = SLAB_SIZE * SLAB_SIZE * pixelBytes(format)
+            val minSide = ceil(sqrt(MIN_CACHE_BYTES.toDouble() / slabBytes)).toInt()
+            val maxSide = sqrt((MAX_CACHE_BYTES / slabBytes).toDouble()).toInt()
+            val requested = ceil(sqrt(tiles.toDouble()) * TILE_SIZE / SLAB_SIZE).toInt()
+            return requested.coerceIn(minSide, maxSide) * SLAB_SIZE
+        }
+        // At most one partial tile at each axis beyond ceil(viewport / tile). Reserve the
+        // prefetch ring only when it also fits. Visible content takes priority over panning.
+        internal fun fits(side: Int, width: Int, height: Int, size: Int, ring: Int, pages: Int = 1): Boolean {
+            val across = side / size
+            val cols = (width + size - 1) / size + 1 + 2 * ring
+            // Each boundary crossing a row needs a separate slot for each adjacent page.
+            val rows = (height + size - 1) / size + pages.coerceAtLeast(1) + 2 * ring
+            return cols.toLong() * rows <= across.toLong() * across
+        }
+
+        internal fun fittingSize(side: Int, width: Int, height: Int, pages: Int = 1, prefetch: Boolean = true): Int {
+            if (prefetch) {
+                TILE_SIZES.lastOrNull { fits(side, width, height, it, 1, pages) }?.let { return it }
+            }
+            return TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) } ?: MIN_TILE_SIZE
+        }
+
         private const val MIN_CACHE_BYTES = 16 * 1024 * 1024
         private const val MAX_CACHE_BYTES = 64 * 1024 * 1024
 
@@ -266,14 +293,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             )
         }
 
-        private val staleSampler by lazy {
-            device.createSampler(
-                GPUSamplerDescriptor(
-                    magFilter = FilterMode.Linear,
-                    minFilter = FilterMode.Linear,
-                )
-            )
-        }
+        private val staleSampler get() = WebGpuRenderer.linearSampler
 
         /** Float error at a tile edge shared by two grids, in pixels: not overlap. */
         private const val EDGE_EPSILON = 0.01f
@@ -350,50 +370,51 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             lut: Boolean = false,
         ): GPURenderPipeline {
             val code = BLIT_SHADER + if (lut) Lut3dTexture.wgsl(1, 0) + BLIT_LUT_FS else BLIT_FS
-            val shaderModule = device.createShaderModule(
+            return device.createShaderModule(
                 GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(code))
-            )
-            return device.createRenderPipeline(
-                GPURenderPipelineDescriptor(
-                    vertex = GPUVertexState(
-                        module = shaderModule, entryPoint = "vs_main", buffers = arrayOf(
-                            GPUVertexBufferLayout(
-                                arrayStride = INSTANCE_BYTES,
-                                stepMode = VertexStepMode.Instance,
-                                attributes = arrayOf(
-                                    GPUVertexAttribute(
-                                        format = VertexFormat.Float32x4,
-                                        offset = 0,
-                                        shaderLocation = 0
+            ).use { shaderModule ->
+                device.createRenderPipeline(
+                    GPURenderPipelineDescriptor(
+                        vertex = GPUVertexState(
+                            module = shaderModule, entryPoint = "vs_main", buffers = arrayOf(
+                                GPUVertexBufferLayout(
+                                    arrayStride = INSTANCE_BYTES,
+                                    stepMode = VertexStepMode.Instance,
+                                    attributes = arrayOf(
+                                        GPUVertexAttribute(
+                                            format = VertexFormat.Float32x4,
+                                            offset = 0,
+                                            shaderLocation = 0
+                                        )
                                     )
                                 )
                             )
-                        )
-                    ),
-                    layout = if (lut) blitLutPipelineLayout else blitPipelineLayout,
-                    fragment = GPUFragmentState(
-                        module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                            GPUColorTargetState(
-                                // Tiles hold RenderPage's output, which is premultiplied, so One
-                                // rather than SrcAlpha.
-                                format = format, blend = GPUBlendState(
-                                    color = GPUBlendComponent(
-                                        srcFactor = BlendFactor.One,
-                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                        operation = BlendOperation.Add
-                                    ), alpha = GPUBlendComponent(
-                                        srcFactor = BlendFactor.One,
-                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                        operation = BlendOperation.Add
+                        ),
+                        layout = if (lut) blitLutPipelineLayout else blitPipelineLayout,
+                        fragment = GPUFragmentState(
+                            module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                                GPUColorTargetState(
+                                    // Tiles hold RenderPage's output, which is premultiplied, so One
+                                    // rather than SrcAlpha.
+                                    format = format, blend = GPUBlendState(
+                                        color = GPUBlendComponent(
+                                            srcFactor = BlendFactor.One,
+                                            dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                            operation = BlendOperation.Add
+                                        ), alpha = GPUBlendComponent(
+                                            srcFactor = BlendFactor.One,
+                                            dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                            operation = BlendOperation.Add
+                                        )
                                     )
                                 )
                             )
-                        )
-                    ),
-                    primitive = GPUPrimitiveState(topology = PrimitiveTopology.TriangleList),
-                    depthStencil = depthStencil,
+                        ),
+                        primitive = GPUPrimitiveState(topology = PrimitiveTopology.TriangleList),
+                        depthStencil = depthStencil,
+                    )
                 )
-            )
+            }
         }
 
         /**
@@ -466,31 +487,79 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private var viewportWidth = 0
     private var viewportHeight = 0
 
-    // [budgetTiles] when the atlas was built - one fixed allocation, so the budget from then on.
-    private var atlasBudgetTiles = 0
-
-    /** [cacheScreens] screens at [TILE_SIZE], ring included, within the cache byte range. */
     private fun budgetTiles(): Int {
-        if (viewportWidth <= 0 || viewportHeight <= 0) return MIN_CACHE_BYTES / TILE_BYTES
+        if (viewportWidth <= 0 || viewportHeight <= 0) return 0
         val cols = ceil(viewportWidth / TILE_SIZE.toFloat()).toInt() + 2
         val rows = ceil(viewportHeight / TILE_SIZE.toFloat()).toInt() + 2
         return (cols * rows * cacheScreens).toInt()
-            .coerceIn(MIN_CACHE_BYTES / TILE_BYTES, MAX_CACHE_BYTES / TILE_BYTES)
     }
 
     /** GPU time a batch aims at, in ns: by default half a 60 Hz frame. Any thread. */
     @Volatile
     var batchTargetNs = 0.5e9 / 60
 
+    private val availableSide get() = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
+
+    // Zero for a paged viewer. A strip needs room for the next page before its edge arrives.
+    var continuousPages = 0
+        set(value) {
+            field = value
+            // No active grid to disrupt. A fresh strip need not carry a dense strip's reserve.
+            if (value == 0) reservedPages = 0
+        }
+    private var viewportSide = 0
+    private var reservedPages = 0
+    private var tileLimit = SLAB_SIZE
+
+    // A fitted image has no offscreen tiles to prefetch. Use the grid's target scale
+    // (including a pinned return home), never a transient translation during a page turn.
+    private fun pagedLimit(width: Int, height: Int, page: ImagePage.ImageSingle?, scale: Float): Int {
+        val overflow = page == null || page.canPanIn(width, height, scale)
+        return fittingSize(availableSide, width, height, prefetch = overflow)
+    }
+
+    internal fun setViewport(
+        width: Int, height: Int, page: ImagePage.ImageSingle? = null, scale: Float = 1f
+    ) {
+        val resized = width != viewportWidth || height != viewportHeight
+        viewportWidth = width
+        viewportHeight = height
+        if (continuousPages == 0) {
+            tileLimit = pagedLimit(width, height, page, scale)
+            preferredTileSize = minOf(measuredSize, tileLimit)
+            return
+        }
+
+        // The reserve can grow for short pages but never shrinks on a scroll. Re-cutting all the
+        // visible grids twice at every boundary discards the sharp tiles just when they are needed.
+        val side = availableSide
+        val pages = maxOf(2, continuousPages)
+        val fresh = resized || side != viewportSide || reservedPages == 0
+        if (!fresh && pages <= reservedPages) return
+        viewportSide = side
+        reservedPages = pages
+        val limit = fittingSize(side, width, height, pages)
+        // Losing the last viable margin must not promote a larger grid while scrolling.
+        tileLimit = if (fresh) limit else minOf(tileLimit, limit)
+        preferredTileSize = minOf(measuredSize, tileLimit)
+    }
+
+    // A temporary zoom ceiling must not forget the size learned on the fitted page.
+    private var measuredSize = MIN_TILE_SIZE
+
+    private fun chooseSize(size: Int) {
+        measuredSize = size
+        preferredTileSize = size
+    }
+
     /**
      * The size grids are cut at from now on, chosen by [reconsiderTileSize] from measured cost.
      * A grid adopts it on its next draw, through the same wipe a scale change goes through, so
      * this never disturbs one mid-gesture.
      */
+    @Volatile
     var preferredTileSize = MIN_TILE_SIZE
-        set(value) {
-            field = value.coerceIn(MIN_TILE_SIZE, SLAB_SIZE)
-        }
+        private set
 
     /**
      * See [TilesFilterChain]. Tiles only: the live fast path ([RenderPage.renderFast]) a pan or
@@ -636,7 +705,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             blockSamples.fill(0)
             blockProbeAttempts.fill(0)
             imageChain.blockSize = BLOCK_SIZE
-            preferredTileSize = MIN_TILE_SIZE
+            chooseSize(MIN_TILE_SIZE)
             invalidate()
         }
     }
@@ -677,40 +746,77 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     // Timestamp-query based GPU cost measurement for [generateTile]'s batches - null wherever the
     // adapter didn't have the feature (see WebGpuRenderer's requiredFeatures), in which case
     // [schedule] times a step per batch by the queue instead - see [measureSubmitted].
-    private val timestampQuerySet: GPUQuerySet? by lazy {
-        if (!device.hasFeature(FeatureName.TimestampQuery)) return@lazy null
-        device.createQuerySet(GPUQuerySetDescriptor(type = QueryType.Timestamp, count = 16))
-    }
+    private var activeQueries: GPUQuerySet? = null
+    private val timestampQuerySet: GPUQuerySet?
+        get() {
+            if (!WebGpuRenderer.isAvailable || !timestampsSupported) return null
+            return activeQueries ?: device.createQuerySet(
+                GPUQuerySetDescriptor(type = QueryType.Timestamp, count = 16)
+            ).also { activeQueries = it }
+        }
 
     /** [resolve] takes the query set, [result] is mapped to read it. */
-    private class TimestampBuffers(val resolve: GPUBuffer, val result: GPUBuffer)
+    private class TimestampBuffers(
+        val owner: GPUQuerySet,
+        val resolve: GPUBuffer,
+        val result: GPUBuffer,
+    ) {
+        fun destroy() {
+            resolve.destroyAndRelease()
+            result.destroyAndRelease()
+        }
+    }
 
     // Recycled: two creates and a destroy per tile was a real slice of a small-tile batch.
     private val timestampPool = ArrayDeque<TimestampBuffers>()
 
-    private fun acquireTimestampBuffers(): TimestampBuffers =
-        timestampPool.removeLastOrNull() ?: TimestampBuffers(
-            device.createBuffer(
-                GPUBufferDescriptor(
-                    size = PROFILE_QUERY_COUNT * 8L,
-                    usage = BufferUsage.QueryResolve or BufferUsage.CopySrc
-                )
-            ),
-            device.createBuffer(
+    private fun acquireTimestampBuffers(): TimestampBuffers {
+        timestampPool.removeLastOrNull()?.let { return it }
+        val queries = checkNotNull(activeQueries)
+        val resolve = device.createBuffer(
+            GPUBufferDescriptor(
+                size = PROFILE_QUERY_COUNT * 8L,
+                usage = BufferUsage.QueryResolve or BufferUsage.CopySrc
+            )
+        )
+        try {
+            val result = device.createBuffer(
                 GPUBufferDescriptor(
                     size = PROFILE_QUERY_COUNT * 8L,
                     usage = BufferUsage.MapRead or BufferUsage.CopyDst
                 )
             )
-        )
+            return TimestampBuffers(queries, resolve, result)
+        } catch (e: Throwable) {
+            resolve.destroyAndRelease()
+            throw e
+        }
+    }
 
     private fun releaseTimestampBuffers(buffers: TimestampBuffers) {
-        // A batch never has more in flight than this.
-        if (timestampPool.size >= MAX_TILES_PER_BATCH) {
-            buffers.resolve.destroyAndRelease()
-            buffers.result.destroyAndRelease()
+        // A map can finish after cleanup, including after another surface has started.
+        if (!WebGpuRenderer.isAvailable) return
+        if (buffers.owner !== activeQueries || timestampPool.size >= MAX_TILES_PER_BATCH) {
+            buffers.destroy()
         } else {
             timestampPool.addLast(buffers)
+        }
+    }
+
+    private inline fun submitTimed(
+        record: (GPUCommandEncoder, TimestampBuffers) -> Unit,
+    ): TimestampBuffers {
+        val timing = acquireTimestampBuffers()
+        var submitted = false
+        try {
+            device.createCommandEncoder().use { encoder ->
+                record(encoder, timing)
+                encoder.submit()
+                submitted = true
+            }
+            return timing
+        } finally {
+            if (!submitted) releaseTimestampBuffers(timing)
         }
     }
 
@@ -741,8 +847,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private val probeAttempts = IntArray(TILE_SIZES.size)
 
     private fun sizeIndex(tileSize: Int) = TILE_SIZES.indexOf(tileSize)
-
-    private fun currentTileCostNs() = tileCostNs.getOrElse(sizeIndex(preferredTileSize)) { 0.0 }
 
     // One block's GPU time per entry of [BLOCK_SIZES], averaged like [tileCostNs]. Apart from tile
     // costs: block size is independent of tile size, so folded in it would shrink tiles for nothing.
@@ -806,14 +910,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
     }
 
-    /** What [step] is expected to cost a batch; unmeasured, a [TILES_PER_BATCH_FALLBACK]th of one. */
-    private fun estimatedNs(step: Generated): Double {
+    /** Older queued grids can still be generating at their own size after a switch. */
+    internal fun estimatedNs(tileSize: Int, blockCount: Int): Double {
         val unmeasured = batchTargetNs / TILES_PER_BATCH_FALLBACK
         val blockCost = currentBlockCostNs()
-        if (step.blocks > 0 && blockCost <= 0.0) return unmeasured
-        val blocks = step.blocks * blockCost
-        if (!step.tile) return blocks
-        val tile = currentTileCostNs()
+        if (blockCount > 0 && blockCost <= 0.0) return unmeasured
+        val blocks = blockCount * blockCost
+        if (tileSize == 0) return blocks
+        val tile = tileCostNs[sizeIndex(tileSize)]
         return if (tile <= 0.0) unmeasured else tile + tileOverheadNs + blocks
     }
 
@@ -821,7 +925,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * Fold one timed tile into its size's average and re-pick [preferredTileSize]. A size outside
      * [TILE_SIZES] is left alone, since nothing here can compare it.
      */
-    private fun recordTileCost(tileSize: Int, sampleNs: Double) {
+    internal fun recordTileCost(tileSize: Int, sampleNs: Double) {
         val i = sizeIndex(tileSize)
         if (i < 0 || sampleNs <= 0.0) return
         tileCostNs[i] =
@@ -867,10 +971,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
 
         // Without timestamps nothing probes other sizes to compare.
-        if (staged || timestampQuerySet == null) {
+        if (staged || !timestampsSupported) {
             // Frozen comparison or not, a size must be able to climb back: a slow start would
             // otherwise pin the smallest.
-            if (current < TILE_SIZES.lastIndex && !climbFailed[current] &&
+            if (preferredTileSize < tileLimit && !climbFailed[current] &&
                 projectedUpNs(current) * TILE_SIZE_MARGIN < batchTargetNs
             ) {
                 switchTileSize(current + 1)
@@ -882,7 +986,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         var best = current
         var bestCost = costPerPixel(current)
         for (i in TILE_SIZES.indices) {
-            if (i == current || tileSamples[i] < TILE_SIZE_SAMPLES) continue
+            if (i == current || TILE_SIZES[i] > tileLimit || tileSamples[i] < TILE_SIZE_SAMPLES) continue
             if (totalTileCostNs(i) > batchTargetNs) continue
             val cost = costPerPixel(i)
             if (cost * TILE_SIZE_MARGIN < bestCost) {
@@ -893,7 +997,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (best == current) return
 
         // Grids re-cut on their next draw - see drawCore's invalidation.
-        preferredTileSize = TILE_SIZES[best]
+        chooseSize(TILE_SIZES[best])
         invalidate()
     }
 
@@ -918,7 +1022,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         climbedFrom = -1
         tileCostNs[i] = 0.0
         tileSamples[i] = 0
-        preferredTileSize = TILE_SIZES[i]
+        chooseSize(TILE_SIZES[i])
         invalidate()
     }
 
@@ -1001,7 +1105,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val texture: GPUTexture = device.createTexture(
             GPUTextureDescriptor(
                 size = GPUExtent3D(side, side),
-                usage = TextureUsage.CopyDst or TextureUsage.TextureBinding,
+                // The first tile covers only a small part of the atlas. Let Dawn clear the
+                // untouched pixels on the GPU instead of staging a full zero-filled upload.
+                usage = TextureUsage.CopyDst or TextureUsage.TextureBinding or TextureUsage.RenderAttachment,
                 format = format
             )
         )
@@ -1120,19 +1226,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     // can be mid-draw, holding one of the page grids the teardown destroys.
     private val atlas: TileAtlas
         get() = atlasOrNull
-            ?: TileAtlas(atlasSide(), Hdr.frameFormat).also { atlasOrNull = it }
-
-    /** Square, whole slabs, big enough for [budgetTiles] tiles of [TILE_SIZE]. */
-    private fun atlasSide(): Int {
-        val budget = budgetTiles()
-        atlasBudgetTiles = budget
-        val perSlab = (SLAB_SIZE / TILE_SIZE) * (SLAB_SIZE / TILE_SIZE)
-        val slabs = (budget + perSlab - 1) / perSlab
-        return ceil(sqrt(slabs.toFloat())).toInt().coerceAtLeast(1) * SLAB_SIZE
-    }
-
-    private fun newGrid(page: ImagePage.ImageSingle, pageScale: Float) =
-        PageTiles(pageScale, page, preferredTileSize)
+            ?: TileAtlas(atlasSide(budgetTiles(), Hdr.frameFormat), Hdr.frameFormat).also { atlasOrNull = it }
 
     /**
      * Release the grid longest without a draw, to get whole slabs back. Never one on screen: its
@@ -1272,7 +1366,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
         }
         // Their slots come back two frames on.
-        if (retired) invalidate()
+        if (retired) {
+            invalidate()
+        } else if (tx in st.txMin..st.txMax && ty in st.tyMin..st.tyMax && !st.atCapacity) {
+            // Multiple pages can still need more than the atlas. Present completed tiles
+            // over the live image instead of waiting forever for the last visible slot.
+            st.atCapacity = true
+            invalidate()
+        }
         return -1
     }
 
@@ -1322,6 +1423,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         var clipR = 0f
         var clipB = 0f
 
+        /** A held frame can settle with live pixels behind the tiles when no more fit. */
+        var atCapacity = false
+
         /** True once the scale has held for two consecutive frames; gates generation. */
         var stable = false
 
@@ -1359,7 +1463,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         val destroyed get() = page.destroyed
 
+        // The inputs and version tiles were cut with, once asked for - see [checkInputs].
+        var inputsKey: Any? = null
+        var inputsVersion = 0L
+        var inputsCut = false
+
         fun destroyAll(atlas: TileAtlas?) {
+            inputsKey = null
+            inputsCut = false
             tiles.values.forEach { atlas?.release(tileSize, it.atlasOrigin) }
             tiles.clear()
             stale?.destroy(atlas)
@@ -1496,7 +1607,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (recording) return
         frame++
         recording = true
-        ErrorScopes.pump()
         imageChain.prune()
 
         val drawnLut = imageLut.applied
@@ -1511,7 +1621,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // only: this is the one point in a frame where no caller holds a grid, and tearing one
         // down mid-draw leaves the caller drawing from destroyed buffers - a segfault.
         atlasOrNull?.let { existing ->
-            if (existing.format != Hdr.frameFormat) {
+            if (existing.format != Hdr.frameFormat ||
+                existing.side < atlasSide(budgetTiles(), Hdr.frameFormat)
+            ) {
                 pages.values.forEach { it.destroyAll(existing) }
                 pages.clear()
                 existing.destroy()
@@ -1646,10 +1758,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
         if (left + right <= 0f || top + bottom <= 0f) return null
 
-        val wantL = max(-anchorX - ts, -left)
-        val wantR = min(dstWidth - anchorX + ts, right)
-        val wantT = max(-anchorY - ts, centerYOffset - top)
-        val wantB = min(dstHeight - anchorY + ts, centerYOffset + bottom)
+        val margin = if (fits(availableSide, dstWidth, dstHeight, tileSize, 1, continuousPages)) ts else 0f
+        val wantL = max(-anchorX - margin, -left)
+        val wantR = min(dstWidth - anchorX + margin, right)
+        val wantT = max(-anchorY - margin, centerYOffset - top)
+        val wantB = min(dstHeight - anchorY + margin, centerYOffset + bottom)
 
         val snapX = round(anchorX)
         val snapY = round(anchorY)
@@ -1761,7 +1874,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val st = pages[page] ?: return null
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
         if (st.contentVersion != versionOf(page) || st.scale != a.pageScale ||
-            st.tileSize != preferredTileSize
+            st.tileSize != minOf(measuredSize, pagedLimit(dst.width, dst.height, page, a.pageScale))
         ) return emptySet()
         val gp = gridPlacement(
             page, dst.width, dst.height, a.anchorX, a.anchorY, 0f, a.pageScale, st.tileSize
@@ -1792,21 +1905,24 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (page.destroyed || !page.highQuality || !enabled) return
         if (!page.hasUploadedImage) return
 
-        viewportWidth = dst.width
-        viewportHeight = dst.height
-
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
-        val st = pages.getOrPut(page) { newGrid(page, a.pageScale) }
+        // A neighbour can fit while the active page overflows, or vice versa.
+        if (viewportWidth != dst.width || viewportHeight != dst.height) {
+            setViewport(dst.width, dst.height, page, a.pageScale)
+        }
+        val size = minOf(measuredSize, pagedLimit(dst.width, dst.height, page, a.pageScale))
+        val st = pages.getOrPut(page) { PageTiles(a.pageScale, page, size) }
 
         val version = versionOf(page)
-        if (st.scale != a.pageScale || st.tileSize != preferredTileSize ||
+        if (st.scale != a.pageScale || st.tileSize != size ||
             st.contentVersion != version
         ) {
             releaseTiles(st)
             st.pending.clear()
             st.scale = a.pageScale
-            st.tileSize = preferredTileSize
+            st.tileSize = size
             st.contentVersion = version
+            st.atCapacity = false
         }
         st.stable = true
 
@@ -2017,10 +2133,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // Unlike drawGridForFullPage, nothing else on this path reports the draw to Hdr.
         page.currentImage?.let { if (it.isHdr) Hdr.noteHdrDrawn(it, it.hdrHeadroom) }
 
-        viewportWidth = dstWidth
-        viewportHeight = dstHeight
+        setViewport(dstWidth, dstHeight, page, pageScale)
 
-        val st = pages.getOrPut(page) { newGrid(page, pageScale) }
+        val st = pages.getOrPut(page) { PageTiles(pageScale, page, preferredTileSize) }
 
         if (applyRetainWindow) {
             // getOrPut just moved page to the end of this access-ordered map - trim the front
@@ -2041,11 +2156,17 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             // A changed centerYOffset at fixed scale means a placeholder corrected its guessed
             // height - invalidate the same way a scale change does. A changed preferred size
             // rides the same path: this is the one moment a grid can be re-cut for free.
-            if (st.contentVersion == version) retireTiles(st) else releaseTiles(st)
+            // New inputs leave the old tiles right to show meanwhile; new content doesn't.
+            if (st.contentVersion == version || st.contentVersion == INPUTS_CHANGED) {
+                retireTiles(st)
+            } else {
+                releaseTiles(st)
+            }
             st.pending.clear()
             st.scale = pageScale
             st.tileSize = preferredTileSize
             st.contentVersion = version
+            st.atCapacity = false
             st.stable = false
             invalidate()
         } else {
@@ -2140,7 +2261,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
 
         if (st.pending.isNotEmpty()) schedule()
-        return covered
+        if (covered) st.atCapacity = false
+        return covered || (pass == null && st.atCapacity)
     }
 
     /**
@@ -2257,7 +2379,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                 usage = BufferUsage.Vertex or BufferUsage.CopyDst
             )
         )
-        device.queue.writeBuffer(instances, 0, bytes.slice())
+        WebGpuRenderer.queue.writeBuffer(instances, 0, bytes.slice())
 
         setBlitPipeline(pass, format, st, false)
         pass.setBindGroup(0, st.bindGroup ?: gridBindGroup().also { st.bindGroup = it })
@@ -2327,7 +2449,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             bytes.putFloat(unpackY(tile.atlasOrigin).toFloat())
         }
         bytes.flip()
-        device.queue.writeBuffer(buffer, 0, bytes.slice())
+        WebGpuRenderer.queue.writeBuffer(buffer, 0, bytes.slice())
     }
 
     /**
@@ -2339,9 +2461,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // Nothing to choose between while [reconsiderTileSize] is frozen, and this would measure
         // the wrong thing anyway: it renders the plain way, with no sampler in the middle.
         if (staged) return null
-        val queries = timestampQuerySet ?: return null
         val index = TILE_SIZES.indices.firstOrNull {
-            TILE_SIZES[it] != preferredTileSize && tileSamples[it] < TILE_SIZE_SAMPLES &&
+            TILE_SIZES[it] <= tileLimit && TILE_SIZES[it] != preferredTileSize &&
+                    tileSamples[it] < TILE_SIZE_SAMPLES &&
                     probeAttempts[it] < 2 * TILE_SIZE_SAMPLES
         } ?: return null
         val tileSize = TILE_SIZES[index]
@@ -2351,30 +2473,30 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             it.stable && !it.destroyed && it.page.hasUploadedImage
         } ?: return null
 
+        val queries = timestampQuerySet ?: return null
         probeAttempts[index]++
         val pool = atlas
-        val timing = acquireTimestampBuffers()
-        val encoder = device.createCommandEncoder()
-        val pass = encoder.beginRenderPass(
-            clearedColorPass(
-                pool.scratchView(tileSize), timestampWrites = GPUPassTimestampWrites(
-                    queries, beginningOfPassWriteIndex = 0, endOfPassWriteIndex = 1
+        val timing = submitTimed { encoder, timing ->
+            val pass = encoder.beginRenderPass(
+                clearedColorPass(
+                    pool.scratchView(tileSize), timestampWrites = GPUPassTimestampWrites(
+                        queries, beginningOfPassWriteIndex = 0, endOfPassWriteIndex = 1
+                    )
                 )
             )
-        )
-        try {
-            // The grid's anchor tile - the middle of the page, as representative as this gets.
-            renderTileContent(st, 0, 0, tileSize, pass, pool.scratch(tileSize))
-        } finally {
-            pass.endAndRelease()
+            try {
+                // The grid's anchor tile - the middle of the page, as representative as this gets.
+                renderTileContent(st, 0, 0, tileSize, pass, pool.scratch(tileSize))
+            } finally {
+                pass.endAndRelease()
+            }
+
+            encoder.resolveQuerySet(queries, 0, 2, timing.resolve, 0)
+            encoder.copyBufferToBuffer(timing.resolve, 0, timing.result, 0, 16)
         }
 
-        encoder.resolveQuerySet(queries, 0, 2, timing.resolve, 0)
-        encoder.copyBufferToBuffer(timing.resolve, 0, timing.result, 0, 16)
-        device.queue.submitAndRelease(encoder)
-
         // Not a run: a probe times an unused size, not a held tile.
-        return measurementScope.launch { measureTileGpuTime(timing, tileSize, null, 16, 0, 0) }
+        return measurementScope.launch(start = CoroutineStart.UNDISPATCHED) { measureTileGpuTime(timing, tileSize, null, 16, 0, 0) }
     }
 
     /**
@@ -2383,7 +2505,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      */
     private fun probeBlockSize(measurementScope: CoroutineScope): Job? {
         if (!imageChain.isActive) return null
-        val queries = timestampQuerySet ?: return null
         val st = pages.values.lastOrNull {
             it.stable && !it.destroyed && it.page.hasUploadedImage && imageChain.runsAt()
         } ?: return null
@@ -2398,12 +2519,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                 BLOCK_SIZES[it] != imageChain.blockSize && blockSamples[it] < TILE_SIZE_SAMPLES &&
                         blockProbeAttempts[it] < 2 * TILE_SIZE_SAMPLES
             } ?: return null
+            val queries = timestampQuerySet ?: return null
             val blockSize = BLOCK_SIZES[index]
             blockProbeAttempts[index]++
 
-            val timing = acquireTimestampBuffers()
-            val encoder = device.createCommandEncoder()
-            try {
+            val timing = submitTimed { encoder, timing ->
                 val opening = GPUPassTimestampWrites(
                     queries,
                     beginningOfPassWriteIndex = 0,
@@ -2412,18 +2532,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                 if (!imageChain.probe(encoder, probed, blockSize, opening)) {
                     // Can't run at this size: never try it again.
                     blockProbeAttempts[index] = 2 * TILE_SIZE_SAMPLES
-                    encoder.close()
-                    releaseTimestampBuffers(timing)
                     continue
                 }
                 closeTimestampSpan(encoder, queries, timing)
-                device.queue.submitAndRelease(encoder)
-            } catch (e: Throwable) {
-                encoder.close()
-                releaseTimestampBuffers(timing)
-                throw e
             }
-            return measurementScope.launch { measureTileGpuTime(timing, 0, null, 16, 1, blockSize) }
+            return measurementScope.launch(start = CoroutineStart.UNDISPATCHED) { measureTileGpuTime(timing, 0, null, 16, 1, blockSize) }
         }
     }
 
@@ -2454,7 +2567,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * [WebGpuRenderer.onDispatcher]. A batch ends once its steps' [estimatedNs] reach
      * [batchTargetNs], re-read as [tileCostNs] and [blockCostNs] accumulate measurements. Each
      * tile's [generate] job is collected and joined once per batch (not per tile) on `this` coroutine directly - no nested
-     * [coroutineScope], and that join is itself what lets a queued frame through, so no separate
+     * coroutine scope, and that join is itself what lets a queued frame through, so no separate
      * [yield] is needed. Without [FeatureName.TimestampQuery], each batch starts on an idle queue
      * and its first step is timed to the queue's completion ([measureSubmitted]), with a flat
      * [delay] between batches.
@@ -2464,16 +2577,19 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         workerActive = true
         workerScope.launch {
             try {
-                while (true) {
+                // A measurement may have suspended across cleanup. Never restart work
+                // or allocate a new query set until another surface supplies live pages.
+                while (pages.isNotEmpty() && WebGpuRenderer.isAvailable) {
                     if (!timestampsSupported) {
                         try {
-                            awaitPumped { device.queue.onSubmittedWorkDone() }
+                            ErrorScopes.pumpingEvents { WebGpuRenderer.queue.onSubmittedWorkDone() }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             Log.w(TAG, "Tile queue unavailable: ${e.message}")
                             break
                         }
+                        if (pages.isEmpty() || !WebGpuRenderer.isAvailable) break
                         timeNextSubmit = true
                     }
                     var spentNs = 0.0
@@ -2488,10 +2604,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                                 step.job?.let { measurements.add(it) }
                                 // Tiles without blocks only: a no-op would drag the average to
                                 // nothing, and block encoding isn't per tile.
-                                if (step.tile && step.blocks == 0) {
+                                if (step.tileSize != 0 && step.blocks == 0) {
                                     recordTileOverhead((System.nanoTime() - started).toDouble())
                                 }
-                                spentNs += estimatedNs(step)
+                                spentNs += estimatedNs(step.tileSize, step.blocks)
                             }
                             generated++
                             // A turn blits prewarmed tiles, so its pages count. Only if it landed:
@@ -2609,10 +2725,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     }
 
     /**
-     * What one worker step submitted: a [tile], or only image filter blocks for one. [job] is its
+     * [tileSize] is zero for a step that only submits image filter blocks. [job] is its
      * timing, null without timestamps.
      */
-    private class Generated(val job: Job?, val tile: Boolean, val blocks: Int)
+    private class Generated(val job: Job?, val tileSize: Int, val blocks: Int)
 
     /**
      * Generate [st]'s tile at ([tx], [ty]) right now if it isn't already cached. Null if nothing
@@ -2752,10 +2868,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                     } finally {
                         pass.endAndRelease()
                     }
+                    val images = ArrayList<Image>(2)
+                    st.page.forEachImage { image, _, _ -> images.add(image) }
+                    checkInputs(st, images)
                     tiles.encode(
                         encoder,
                         st.scale,
-                        filterPlacement(st, sourceScale, originX - halo, originY - halo),
+                        filterPlacement(st, sourceScale, originX - halo, originY - halo, images),
                         if (run != null && mode.detailed) timestamps?.querySet else null
                     )
                 } else {
@@ -2799,7 +2918,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // A tile not encoded - already cut, or no atlas room - filled none of them.
         commits.forEach { it() }
         val submitted = st.tiles[key(tx, ty)] !== before
-        return if (submitted) Generated(job, true, encoded) else null
+        return if (submitted) Generated(job, ts, encoded) else null
     }
 
     private fun missingBlocks(levels: ImageLevels.Ready) =
@@ -2822,37 +2941,37 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     ): Generated? {
         val queries = timestampQuerySet
         val timing = if (queries != null) acquireTimestampBuffers() else null
-        val encoder = device.createCommandEncoder()
         var made = 0
         var timed = false
         var submitted = 0L
         val commits = ArrayList<() -> Unit>()
         try {
-            var opening = queries?.let {
-                GPUPassTimestampWrites(
-                    it,
-                    beginningOfPassWriteIndex = 0,
-                    endOfPassWriteIndex = Constants.QUERY_SET_INDEX_UNDEFINED
+            device.createCommandEncoder().use { encoder ->
+                var opening = queries?.let {
+                    GPUPassTimestampWrites(
+                        it,
+                        beginningOfPassWriteIndex = 0,
+                        endOfPassWriteIndex = Constants.QUERY_SET_INDEX_UNDEFINED
+                    )
+                }
+                for (f in levels.images) {
+                    if (made >= limit) break
+                    val filled =
+                        imageChain.fill(encoder, f.image, f.rect, opening, limit - made)
+                    if (filled.made > 0) opening = null
+                    made += filled.made
+                    commits.add(filled.commit)
+                }
+                if (made > 0 && queries != null && timing != null) closeTimestampSpan(
+                    encoder,
+                    queries,
+                    timing
                 )
+                timed = queries == null && made > 0 && takeTimedSubmit()
+                submitted = System.nanoTime()
+                encoder.submit()
             }
-            for (f in levels.images) {
-                if (made >= limit) break
-                val filled =
-                    imageChain.fill(encoder, f.image, f.rect, opening, limit - made)
-                if (filled.made > 0) opening = null
-                made += filled.made
-                commits.add(filled.commit)
-            }
-            if (made > 0 && queries != null && timing != null) closeTimestampSpan(
-                encoder,
-                queries,
-                timing
-            )
-            timed = queries == null && made > 0 && takeTimedSubmit()
-            submitted = System.nanoTime()
-            device.queue.submitAndRelease(encoder)
         } catch (e: Throwable) {
-            encoder.close()
             timing?.let { releaseTimestampBuffers(it) }
             throw e
         }
@@ -2865,7 +2984,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // frame asks again.
         if (requeue && missingBlocks(levels) < levels.missing) st.pending.add(key(tx, ty))
         val job = timing?.let {
-            measurementScope.launch {
+            measurementScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 measureTileGpuTime(
                     it,
                     0,
@@ -2880,7 +2999,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         } else {
             null
         }
-        return Generated(job, false, made)
+        return Generated(job, 0, made)
     }
 
     /**
@@ -3190,19 +3309,22 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     ): Job? {
         val queries = timestampQuerySet
         if (queries == null) {
-            val encoder = device.createCommandEncoder()
-            // Before the pass opens: a compute pass cannot nest inside a render pass.
-            prepare(encoder, null)
-            val pass = encoder.beginRenderPass(clearedColorPass(pool.scratchView(st.tileSize)))
-            try {
-                render(pass, pool.scratch(st.tileSize))
-            } finally {
-                pass.endAndRelease()
+            val timed: Boolean
+            val submitted: Long
+            device.createCommandEncoder().use { encoder ->
+                // Before the pass opens: a compute pass cannot nest inside a render pass.
+                prepare(encoder, null)
+                val pass = encoder.beginRenderPass(clearedColorPass(pool.scratchView(st.tileSize)))
+                try {
+                    render(pass, pool.scratch(st.tileSize))
+                } finally {
+                    pass.endAndRelease()
+                }
+                pool.copyScratchInto(encoder, origin, st.tileSize)
+                timed = takeTimedSubmit()
+                submitted = System.nanoTime()
+                encoder.submit()
             }
-            pool.copyScratchInto(encoder, origin, st.tileSize)
-            val timed = takeTimedSubmit()
-            val submitted = System.nanoTime()
-            device.queue.submitAndRelease(encoder)
             storeTile(st, key, origin)
             if (run != null) {
                 run.cpuMs = (System.nanoTime() - run.cpuStart) / 1e6
@@ -3210,18 +3332,18 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
             if (!timed) return null
             val made = blocks()
+            // A queued timing job can start after the page has been re-cut at a new size.
+            val tileSize = st.tileSize
             return measurementScope.launch {
-                measureSubmitted(submitted, st.tileSize, made, blockSize)
+                measureSubmitted(submitted, tileSize, made, blockSize)
             }
         }
 
-        val timing = acquireTimestampBuffers()
-        val encoder = device.createCommandEncoder()
         // A detailed profiled tile also writes the page draw's end, each filter's pass (see
         // [TilesFilterChain.encode]) and the final resize's start.
         val detailed = run != null && mode.detailed
         val count = if (detailed) PROFILE_QUERY_COUNT else 2
-        try {
+        val timing = submitTimed { encoder, timing ->
             // [prepare]'s passes run before this one and would otherwise go unmeasured, and
             // [schedule] paces batches by this number - a tile that reads as free gets queued
             // eight at a time. So the first pass [prepare] opens carries the opening
@@ -3260,18 +3382,12 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             pool.copyScratchInto(encoder, origin, st.tileSize)
             encoder.resolveQuerySet(queries, 0, count, timing.resolve, 0)
             encoder.copyBufferToBuffer(timing.resolve, 0, timing.result, 0, count * 8L)
-
-            device.queue.submitAndRelease(encoder)
-            if (run != null) run.cpuMs = (System.nanoTime() - run.cpuStart) / 1e6
-        } catch (e: Throwable) {
-            encoder.close()
-            releaseTimestampBuffers(timing)
-            throw e
         }
+        if (run != null) run.cpuMs = (System.nanoTime() - run.cpuStart) / 1e6
         storeTile(st, key, origin)
 
         val made = blocks()
-        return measurementScope.launch {
+        return measurementScope.launch(start = CoroutineStart.UNDISPATCHED) {
             measureTileGpuTime(
                 timing,
                 st.tileSize,
@@ -3298,26 +3414,21 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         blockSize: Int,
     ) {
         val result = timing.result
-        try {
-            awaitPumped { result.mapAndAwait(MapMode.Read, 0, bytes.toLong()) }
-        } catch (e: CancellationException) {
-            // Still in flight, possibly - not safe to hand back.
-            timing.resolve.destroyAndRelease()
-            result.destroyAndRelease()
-            throw e
-        } catch (e: Exception) {
-            // A lost device fails every pending map. The timing only paces tile batches, and
-            // rethrowing escaped the worker scope as an uncaught exception that killed the app.
-            timing.resolve.destroyAndRelease()
-            result.destroyAndRelease()
+        val timestamps = try {
+            ErrorScopes.pumpingEvents { result.mapAndAwait(MapMode.Read, 0, bytes.toLong()) }
+            if (!WebGpuRenderer.isAvailable) return
+            val mapped = result.getConstMappedRange(0, bytes.toLong())
+            mapped.order(ByteOrder.nativeOrder())
+            LongArray(bytes / 8) { mapped.getLong(it * 8) }.also { result.unmap() }
+        } catch (e: Throwable) {
+            // A pending or failed map cannot go back into circulation.
+            if (WebGpuRenderer.isAvailable) timing.destroy()
+            if (e is CancellationException || e !is Exception) throw e
             Log.w(TAG, "Tile timing unavailable: ${e.message}")
             return
         }
-        val mapped = result.getConstMappedRange(0, bytes.toLong())
-        mapped.order(ByteOrder.nativeOrder())
-        val timestamps = LongArray(bytes / 8) { mapped.getLong(it * 8) }
-        result.unmap()
         releaseTimestampBuffers(timing)
+        if (timing.owner !== activeQueries) return
         val start = timestamps[0]
         val end = timestamps[1]
         if (start > 0 && end > start) recordSpan((end - start).toDouble(), tileSize, blocks, blockSize)
@@ -3355,7 +3466,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      */
     private suspend fun measureSubmitted(submitted: Long, tileSize: Int, blocks: Int, blockSize: Int) {
         try {
-            awaitPumped { device.queue.onSubmittedWorkDone() }
+            ErrorScopes.pumpingEvents { WebGpuRenderer.queue.onSubmittedWorkDone() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -3363,20 +3474,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             return
         }
         recordSpan((System.nanoTime() - submitted).toDouble(), tileSize, blocks, blockSize)
-    }
-
-    private suspend fun awaitPumped(block: suspend () -> Unit) = coroutineScope {
-        val pump = launch {
-            while (isActive) {
-                WebGpuRenderer.instance.processEvents()
-                delay(1.milliseconds)
-            }
-        }
-        try {
-            block()
-        } finally {
-            pump.cancel()
-        }
     }
 
     private fun clearedColorPass(
@@ -3419,7 +3516,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * pixel; [x]/[y] is the input's first pixel from the grid's anchor.
      */
     private fun filterPlacement(
-        st: PageTiles, sourceScale: Float, x: Float, y: Float
+        st: PageTiles, sourceScale: Float, x: Float, y: Float, images: List<Image> = emptyList(),
     ): FilterPlacement {
         val (left, right) = pageHorizontalExtent(st.page, st.scale)
         val height = st.scale * st.page.height
@@ -3433,14 +3530,33 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             st.scale / sourceScale,
             st.tileSize.toFloat(),
             st.page.filterSeed,
+            images,
         )
     }
 
-    /** What the budgeted tiles come to - the area every tile size is held to, whatever its own. */
-    private val maxTileBytes
-        get() = (if (atlasOrNull != null) atlasBudgetTiles else budgetTiles()).toLong() * TILE_BYTES
+    /**
+     * Marks [st]'s page stale if what its tile filters' pre-passes depend on in [images] changed
+     * since its tiles were cut, such as one side of a spread loading later.
+     */
+    private fun checkInputs(st: PageTiles, images: List<Image>) {
+        val key = tilesFilters.inputsKey(st.scale, images)
+        val version = st.contentVersion
+        if (st.inputsCut && st.inputsVersion == version && st.inputsKey != key) {
+            st.contentVersion = INPUTS_CHANGED
+        }
+        st.inputsKey = key
+        st.inputsVersion = version
+        st.inputsCut = true
+    }
 
-    private fun tileBytes(st: PageTiles) = st.tileSize.toLong() * st.tileSize * 4
+    private val tilePixelBytes get() = pixelBytes(atlasOrNull?.format ?: Hdr.frameFormat)
+    private val maxTileBytes: Long
+        get() {
+            val side = availableSide
+            return side.toLong() * side * tilePixelBytes
+        }
+
+    private fun tileBytes(st: PageTiles) = st.tileSize.toLong() * st.tileSize * tilePixelBytes
 
     /**
      * Evict least-recently-used tiles down to [maxTileBytes], best-effort.
@@ -3481,6 +3597,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             if (!WebGpuRenderer.isAvailable) {
                 pages.clear()
                 atlasOrNull = null
+                activeQueries = null
                 timestampPool.clear()
                 stencilTextures.fill(null)
                 stencilViews.fill(null)
@@ -3503,7 +3620,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                 pages.clear()
                 atlasOrNull?.destroy()
                 atlasOrNull = null
-                timestampPool.forEach { it.resolve.destroyAndRelease(); it.result.destroyAndRelease() }
+                activeQueries?.close()
+                activeQueries = null
+                timestampPool.forEach { it.destroy() }
                 timestampPool.clear()
                 for (i in 0 until STENCIL_BUFFER_COUNT) {
                     stencilViews[i]?.close()

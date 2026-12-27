@@ -8,6 +8,7 @@
 
 #include "check.h"
 
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -161,6 +162,28 @@ TEST(pixelCountRefusesAnAllocationItCannotAddress) {
   // that a caller would then happily allocate and overrun.
   const size_t huge = pixel_count(0x7FFFFFFF, 0x7FFFFFFF, sizeof(size_t) > 4 ? 16 : 4);
   CHECK(huge == 0 || huge <= SIZE_MAX / 16);
+}
+
+TEST(halfSizeIncludesOddTrailingPixels) {
+  // Weight by area in linear light. A white edge above SDR white must contribute.
+  std::remove_const_t<std::remove_pointer_t<decltype(JNIEnv::functions)>> functions{};
+  functions.GetDirectBufferAddress = [](JNIEnv *, jobject buffer) -> void * {
+    return reinterpret_cast<void *>(buffer);
+  };
+  functions.GetDirectBufferCapacity = [](JNIEnv *, jobject) -> jlong { return 72; };
+  JNIEnv env{&functions};
+  for (const int w : {2, 3}) {
+    for (const int h : {2, 3}) {
+      uint16_t src[3 * 3 * 4]{}, dst[4]{};
+      for (int i = 0; i < w * h; ++i) src[i * 4 + 3] = float_to_half(1.f);
+      src[(w * h - 1) * 4] = float_to_half(2.f);
+      Java_ca_mpreg_webgpuviewer_ImageUtil_resizeLinearAreaNativeF16(
+          &env, nullptr, reinterpret_cast<jobject>(src),
+          reinterpret_cast<jobject>(dst), w, h);
+      CHECK_NEAR(half_to_float(dst[0]), srgb_encode(srgb_decode(2.f) / (w * h)), 0.001);
+      CHECK_EQ(dst[3], float_to_half(1.f));
+    }
+  }
 }
 
 int main() { return check::main(); }

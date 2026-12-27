@@ -9,7 +9,9 @@ plugins {
 // scripts/version.sh is the only version source: releasing is tagging. The artifact drops the tag's
 // leading v, so tag v58.1.0 releases webgpuviewer 58.1.0.
 val versionName: String = providers.exec {
-    commandLine("bash", rootProject.file("scripts/version.sh").path)
+    workingDir(rootProject.projectDir)
+    // Git for Windows supplies a Bash that understands its worktree paths and line endings.
+    commandLine("git", "-c", "alias.fork-version=!bash scripts/version.sh", "fork-version")
     isIgnoreExitValue = true
 }.standardOutput.asText.map { it.trim() }.getOrElse("").ifEmpty { "unknown" }
 val artifactVersion: String = versionName.removePrefix("v")
@@ -79,9 +81,8 @@ tasks.register("writeIvyDescriptor") {
         .flatMap { it.incoming.resolutionResult.rootComponent }
     val descriptor = layout.buildDirectory.file("outputs/ivy/ivy-$artifactVersion.xml")
     inputs.property("version", artifactVersion)
-    outputs.file(descriptor)
-    doLast {
-        val dependencies = runtime.get().dependencies
+    val resolved = runtime.map { root ->
+        root.dependencies
             .filterIsInstance<ResolvedDependencyResult>()
             .filterNot { dependency ->
                 // A BOM shapes versions but ships no artifact.
@@ -95,6 +96,11 @@ tasks.register("writeIvyDescriptor") {
             .joinToString("\n") {
                 """        <dependency org="${it.group}" name="${it.name}" rev="${it.version}" conf="default->default"/>"""
             }
+    }
+    inputs.property("dependencies", resolved)
+    outputs.file(descriptor)
+    doLast {
+        val dependencies = resolved.get()
         descriptor.get().asFile.apply { parentFile.mkdirs() }.writeText(
             """
             |<?xml version="1.0" encoding="UTF-8"?>

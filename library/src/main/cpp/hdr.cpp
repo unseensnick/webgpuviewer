@@ -131,6 +131,10 @@ static inline uint8_t srgb_encode_u8(float linear) {
 
 /* --------------------------------------------------------------- resize */
 
+extern "C" JNIEXPORT void JNICALL
+Java_ca_mpreg_webgpuviewer_ImageUtil_resizeLinearAreaToNativeF16(
+    JNIEnv *, jobject, jobject, jobject, jint, jint, jint, jint);
+
 /* resize.cpp's box filter without the clamp to 1.0, which would throw away
  * every highlight. */
 extern "C" JNIEXPORT void JNICALL
@@ -143,6 +147,12 @@ Java_ca_mpreg_webgpuviewer_ImageUtil_resizeLinearAreaNativeF16(
 
   const int dstWidth = srcWidth / 2;
   const int dstHeight = srcHeight / 2;
+  // The 2x2 fast path would omit the last column or row on odd-sized images.
+  if (srcWidth % 2 || srcHeight % 2) {
+    Java_ca_mpreg_webgpuviewer_ImageUtil_resizeLinearAreaToNativeF16(
+        env, thiz, src_buffer, dst_buffer, srcWidth, srcHeight, dstWidth, dstHeight);
+    return;
+  }
   const size_t dst_px = pixel_count(dstWidth, dstHeight, 8);
   if (!dst_px)
     return;

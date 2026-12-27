@@ -22,17 +22,11 @@ private val device get() = WebGpuRenderer.device
 
 // The shader source is per format too: a storage texture's format is part of the text.
 private val pipelines = FormatKeyed { format ->
-    device.createComputePipeline(
-        GPUComputePipelineDescriptor(
-            GPUComputeState(
-                device.createShaderModule(
-                    GPUShaderModuleDescriptor(
-                        shaderSourceWGSL = GPUShaderSourceWGSL(lineShader(format))
-                    )
-                )
-            )
-        )
-    )
+    device.createShaderModule(
+        GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(lineShader(format)))
+    ).use { module ->
+        device.createComputePipeline(GPUComputePipelineDescriptor(GPUComputeState(module)))
+    }
 }
 
 private fun lineShader(format: Int) = """

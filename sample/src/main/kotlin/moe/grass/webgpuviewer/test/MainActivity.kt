@@ -26,29 +26,48 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch {
+            if (!withContext(Dispatchers.Default) { WebGpuRenderer.isAvailable }) {
+                finish()
+                return@launch
+            }
+            showImages()
+        }
+    }
+
+    private fun showImages() {
         binding = MainActivityBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        val state = binding.viewer.state
+        val state = binding.root.state
         state.fetchPage = { index -> pages.getOrNull(current + index) }
         state.onPageChange = { direction -> current += direction }
 
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             for (name in ASSETS) {
-                val decoded = withContext(Dispatchers.IO) {
-                    ImageDecoder.new(assets.open(name)).decodeNext()
-                }
-                val image = Image(
-                    decoded.image, decoded.width, decoded.height,
-                    hdr = decoded.isHdr, hdrHeadroom = decoded.hdrHeadroom,
-                )
-                withContext(WebGpuRenderer.dispatcher) {
-                    pages += ImagePage.ImageSingle(image).apply {
-                        parent = state
-                        x = homeX
-                        y = homeY
-                        scale = homeScale
+                val image = assets.open(name).use { stream ->
+                    ImageDecoder.open(stream).use { decoder ->
+                        decoder.decodeNext().use { frame ->
+                            Image(
+                                frame.image, frame.width, frame.height,
+                                hdr = decoder.isHdr, hdrHeadroom = decoder.hdrHeadroom,
+                            )
+                        }
                     }
+                }
+                var attached = false
+                try {
+                    withContext(WebGpuRenderer.dispatcher) {
+                        pages += ImagePage.ImageSingle(image).apply {
+                            parent = state
+                            x = homeX
+                            y = homeY
+                            scale = homeScale
+                        }
+                        attached = true
+                    }
+                } finally {
+                    if (!attached) image.cleanup()
                 }
                 state.invalidate()
             }
@@ -57,6 +76,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (!::binding.isInitialized) return
         // lifecycleScope is cancelled by now.
         WebGpuRenderer.dispatcher.dispatch(EmptyCoroutineContext) {
             pages.forEach { it.cleanup() }

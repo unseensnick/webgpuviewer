@@ -1,12 +1,8 @@
 package ca.mpreg.webgpuviewer.filter
 
-import androidx.webgpu.AddressMode
-import androidx.webgpu.FilterMode
 import androidx.webgpu.GPUBindGroupEntry
 import androidx.webgpu.GPUCommandEncoder
 import androidx.webgpu.GPUExtent3D
-import androidx.webgpu.GPUSampler
-import androidx.webgpu.GPUSamplerDescriptor
 import androidx.webgpu.GPUTexture
 import androidx.webgpu.GPUTextureDescriptor
 import androidx.webgpu.GPUTextureView
@@ -270,19 +266,6 @@ class FullscreenFilterChain {
 
     // ---- tail blit ----
 
-    // Linear, not the default nearest: the only filters that reach this path are the ones that
-    // couldn't write the swapchain, which includes any that resampled to a different size.
-    private val blitSampler: GPUSampler by lazy {
-        device.createSampler(
-            GPUSamplerDescriptor(
-                magFilter = FilterMode.Linear,
-                minFilter = FilterMode.Linear,
-                addressModeU = AddressMode.ClampToEdge,
-                addressModeV = AddressMode.ClampToEdge,
-            )
-        )
-    }
-
     /**
      * Copies a filter's offscreen result to the swapchain - see [endFrame]'s `direct`. A filter
      * itself, so it inherits the pipeline, pass and per-texture bind group caching rather than
@@ -293,7 +276,7 @@ class FullscreenFilterChain {
         override val code get() = BLIT_FS
         override fun entries(src: GPUTextureView) = arrayOf(
             GPUBindGroupEntry(0, textureView = src),
-            GPUBindGroupEntry(1, sampler = blitSampler),
+            GPUBindGroupEntry(1, sampler = WebGpuRenderer.linearSampler),
         )
     }
 

@@ -30,6 +30,164 @@ class WgslNetworkTest {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
 """
 
+    private val reduce = """
+//!DESC count
+//!REDUCE
+//!BIND HOOKED
+//!STORE hist 1024
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> hist: array<atomic<u32>, 256>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { atomicAdd(&hist[0], u32(textureLoad(t, id.xy, 0).r)); }
+"""
+
+    private val once = """
+//!DESC finish
+//!ONCE
+//!GROUPS 1 1
+//!STORE levels 16
+@group(0) @binding(0) var<storage, read> hist: array<u32, 256>;
+@group(0) @binding(1) var<storage, read_write> levels: vec4<f32>;
+@compute @workgroup_size(1)
+fn main() { levels = vec4<f32>(f32(hist[0])); }
+"""
+
+    private val apply = pass
+        .replace("@compute", "@group(0) @binding(2) var<uniform> levels: vec4<f32>;\n@compute")
+        .replace("{}", "{ let l = levels; }")
+
+    @Test
+    fun cacheKeysRespectOverridesAndReductionGeometry() {
+        fun key(name: String): String {
+            val shader = pass.replace("@group(0) @binding(0)", "override X: f32 = 0.0;\noverride Y: f32 = 0.0;\n@group(0) @binding(0)")
+            val net = WgslNetwork.parse("//!PARAM $name\n//!DEFAULT 1\n$shader")
+            return net.pipelineKey(net.stages.single(), floatArrayOf(1f))
+        }
+        assertTrue(key("X") != key("Y"))
+        fun signature(size: Int) = WgslNetwork.parse(
+            reduce.replace("//!REDUCE", "//!REDUCE\n//!COMPUTE $size $size") + once + apply
+        ).prepassSignature
+        assertTrue(signature(8) != signature(16))
+    }
+
+    @Test
+    fun visibleHdrTilesFitBeforePrefetch() {
+        val side = TileRenderer.atlasSide(198, androidx.webgpu.TextureFormat.RGBA16Float)
+        assertEquals(2560, side)
+        for ((w, h) in listOf(1440 to 3200, 3200 to 1440, 2256 to 2504, 1080 to 2400)) {
+            val size = TileRenderer.fittingSize(side, w, h)
+            assertTrue(TileRenderer.fits(side, w, h, size, 0))
+        }
+        assertTrue(!TileRenderer.fits(side, 1440, 3200, 512, 0))
+        assertTrue(!TileRenderer.fits(side, 1440, 3200, 256, 1))
+    }
+
+    @Test
+    fun pagedAndContinuousViewersKeepPrefetchWhenAnyGridCanAffordIt() {
+        for (pages in 1..3) {
+            val size = TileRenderer.fittingSize(3072, 1080, 2408, pages)
+            assertEquals(256, size)
+            assertTrue(TileRenderer.fits(3072, 1080, 2408, size, 1, pages))
+
+            val fold = TileRenderer.fittingSize(2560, 1856, 2160, pages)
+            assertEquals(128, fold)
+            assertTrue(TileRenderer.fits(2560, 1856, 2160, fold, 1, pages))
+
+            val tall = TileRenderer.fittingSize(2560, 1440, 3200, pages)
+            assertEquals(if (pages == 1) 256 else 128, tall)
+            assertTrue(TileRenderer.fits(2560, 1440, 3200, tall, 0, pages))
+            assertTrue(!TileRenderer.fits(2560, 1440, 3200, tall, 1, pages))
+        }
+    }
+
+    @Test
+    fun continuousPagesDoNotShareSlotsAcrossTheirBoundary() {
+        val size = TileRenderer.fittingSize(2560, 1440, 3200, pages = 6)
+        assertEquals(128, size)
+        // Six 534px pages, centred horizontally. A row straddling pages is cut twice.
+        val rows = (0 until 6).sumOf { i ->
+            val start = 534 * i
+            val end = minOf(3200, start + 534)
+            (end + size - 1) / size - start / size
+        }
+        val columns = 2 * ((720 + size - 1) / size)
+        assertEquals(360, rows * columns)
+        assertTrue(rows * columns <= (2560 / size) * (2560 / size))
+    }
+
+    @Test
+    fun atlasStaysWithinPhysicalBudget() {
+        for (hdr in listOf(false, true)) {
+            val format = if (hdr) androidx.webgpu.TextureFormat.RGBA16Float else androidx.webgpu.TextureFormat.RGBA8Unorm
+            for (tiles in 0..1024) {
+                val side = TileRenderer.atlasSide(tiles, format)
+                val bytes = side * side * (if (hdr) 8 else 4)
+                assertTrue(bytes in (16 shl 20)..(64 shl 20))
+                assertEquals(0, side % 512)
+            }
+        }
+    }
+
+    @Test
+    fun prepasses() {
+        val net = WgslNetwork.parse(reduce + once + apply)
+        assertEquals(listOf(WgslNetwork.Pass.Reduce, WgslNetwork.Pass.Once), net.prepasses.map { it.pass })
+        assertEquals(1, net.stages.size)
+        assertEquals(listOf("hist", "levels"), net.stores.map { it.name })
+        assertTrue(net.stores.single { it.name == "levels" }.uniform)
+        assertTrue(!net.stores.single { it.name == "hist" }.uniform)
+        assertTrue(net.stages.single().readsStores)
+        assertEquals(1, net.prepasses[1].groupsX)
+
+        fails("a pre-pass after an ordinary one", reduce + apply + once)
+        fails("an undeclared store", pass.replace("@compute", "@group(0) @binding(2) var<uniform> x: vec4<f32>;\n@compute"))
+        fails("an ordinary pass writing a store", reduce + once + apply.replace("var<uniform> levels", "var<storage, read_write> levels"))
+        fails("STORE on an ordinary pass", pass.replace("//!BIND HOOKED", "//!BIND HOOKED\n//!STORE x 16"))
+        fails("a store nothing writes", reduce + once.replace("levels = vec4<f32>(f32(hist[0]));", "") + apply)
+        fails("REDUCE binding a SAVE", reduce.replace("//!BIND HOOKED", "//!BIND OTHER") + once + apply)
+        failsWith(
+            "finish: a //!ONCE pass reads no texture",
+            reduce + once.replace("//!ONCE", "//!ONCE\n//!BIND HOOKED")
+                .replace("@compute", "@group(0) @binding(2) var t: texture_2d<f32>;\n@compute") + apply,
+        )
+        fails("GROUPS on REDUCE", reduce.replace("//!REDUCE", "//!REDUCE\n//!GROUPS 2 2") + once + apply)
+        fails("both kinds", reduce.replace("//!REDUCE", "//!REDUCE\n//!ONCE") + once + apply)
+        fails("STORE size", reduce.replace("hist 1024", "hist 1022") + once + apply)
+        failsWith(
+            "finish: //!STORE hist is declared twice",
+            reduce + once.replace("//!STORE levels 16", "//!STORE levels 16\n//!STORE hist 16") + apply,
+        )
+        failsWith(
+            "count: a //!REDUCE pass's 8x6 block must be powers of two",
+            reduce.replace("@workgroup_size(8, 8)", "@workgroup_size(8, 6)") + once + apply,
+        )
+        failsWith(
+            "levels: 16400 bytes, over a uniform's 16384",
+            reduce + once.replace("levels 16", "levels 16400") + apply,
+        )
+        fails("only pre-passes", reduce + once)
+    }
+
+    @Test
+    fun prepassInputsDependOnTheFiltersActiveAtThisZoom() {
+        val zoomed = apply.replace("//!COMPUTE", "//!WHEN OUTPUT.w HOOKED.w >\n//!COMPUTE")
+        val filter = ImageFilterWgsl(reduce + once + zoomed)
+        assertEquals(null, filter.inputsKey(emptyList(), 1f))
+        val active = filter.inputsKey(emptyList(), 2f)
+        assertTrue(active != null)
+        assertEquals(active, filter.inputsKey(emptyList(), 3f))
+        assertEquals(null, filter.inputsKey(emptyList(), 0.5f))
+    }
+
+    @Test
+    fun sharingMeasurementsIgnoresTheFinalPassButDistinguishesDifferentMeasurements() {
+        fun key(source: String) = ImageFilterWgsl(source).inputsKey(emptyList(), 1f)
+        val measured = key(reduce + once + apply)
+        assertTrue(measured != null)
+        assertEquals(measured, key(reduce + once + apply.replace("let l = levels", "let l = levels * 2.0")))
+        assertTrue(measured != key(reduce.replace("id.xy, 0).r", "id.xy, 0).g") + once + apply))
+    }
+
     @Test
     fun expressions() {
         assertEquals(1.0, eval("OUTPUT.w HOOKED.w / 1.3 >", "OUTPUT.w" to 300.0, "HOOKED.w" to 200.0), 0.0)
@@ -124,6 +282,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
         samplerFails("//!REACH -1\n$body")
         samplerFails("//!REACH 17\n$body")
         samplerFails("//!REACH two\n$body")
+    }
+
+    private fun failsWith(message: String, src: String) {
+        try {
+            WgslNetwork.parse(src)
+            fail("accepted: $message")
+        } catch (e: IllegalArgumentException) {
+            assertEquals(message, e.message)
+        }
     }
 
     private fun samplerFails(src: String) {

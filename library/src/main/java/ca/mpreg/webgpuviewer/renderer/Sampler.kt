@@ -2,7 +2,6 @@ package ca.mpreg.webgpuviewer.renderer
 
 import androidx.webgpu.ErrorFilter
 import androidx.webgpu.GPUConstantEntry
-import kotlinx.coroutines.withContext
 
 /**
  * The WGSL [TileRenderer] resolves a high-quality tile with: in one step through [RenderPage.render],
@@ -80,7 +79,7 @@ class Sampler private constructor(
      */
     suspend fun validate() {
         if (!WebGpuRenderer.isAvailable) return
-        val error = withContext(WebGpuRenderer.dispatcher) {
+        val error = WebGpuRenderer.onDispatcher { _ ->
             val device = WebGpuRenderer.device
             device.pushErrorScope(ErrorFilter.Validation)
             val built = try {

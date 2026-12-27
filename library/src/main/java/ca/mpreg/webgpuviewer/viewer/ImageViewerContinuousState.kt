@@ -665,8 +665,14 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         return listOf(shown, s.cameraDocY, s.offsetX, s.scale, width, height)
     }
 
+    // The margin can contain a mix of images and other page types. Only pages which can
+    // submit tiles need atlas rows, just as in TileRenderer.drawCore.
+    private fun ContinuousRenderSnapshot.tilePages() =
+        pages.count { !it.page.destroyed && tiled(it.page) != null }
+
     override fun tilesComplete(snapshot: Any): Boolean {
         val s = snapshot as? ContinuousRenderSnapshot ?: return super.tilesComplete(snapshot)
+        tiles.continuousPages = s.tilePages()
         // Not `all`, which stops at the first miss: every page's tiles are queued.
         return s.pages.map { vp ->
             val page = tiled(vp.page) ?: return@map true
@@ -908,6 +914,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         encoder: GPUCommandEncoder, texture: GPUTexture, snapshot: Any
     ) {
         val s = snapshot as ContinuousRenderSnapshot
+        tiles.continuousPages = s.tilePages()
         tiles.newFrame()
         // Still clear: the swapchain rotates buffers, so leaving it would show a stale frame.
         if (s.pages.isEmpty()) {

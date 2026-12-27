@@ -6,11 +6,12 @@ spreads, HDR, tiled rendering of large images and page-turn transitions. This is
 [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer), which Reikai's high quality
 manga renderer is built on.
 
-The fork stays a small set of commits on top of an upstream release.
+Image and tile filters can measure the whole image before processing it, including the two
+pages of a spread together for tile filters. See the [shader spec](docs/shader-spec.md).
 
 ## What the fork adds
 
-On top of upstream 60, as release `60.1.0` (details in [CHANGELOG.md](CHANGELOG.md)):
+On top of upstream 61 (details in [CHANGELOG.md](CHANGELOG.md)):
 
 - **Space between a spread's two pages**, as a share of one page's width. The spread uses spare
   screen width before its pages shrink, and a single page or a wide page beside a spread keeps the

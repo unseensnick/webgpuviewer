@@ -62,34 +62,34 @@ abstract class Transition {
     protected open val premultipliedOutput: Boolean = false
 
     protected open val pipelines = FormatKeyed { format ->
-        val shaderModule = device.createShaderModule(
+        device.createShaderModule(
             GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(code))
-        )
-
-        device.createRenderPipeline(
-            GPURenderPipelineDescriptor(
-                vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
-                fragment = GPUFragmentState(
-                    shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                        GPUColorTargetState(
-                            format = format, blend = GPUBlendState(
-                                color = GPUBlendComponent(
-                                    srcFactor = if (premultipliedOutput) BlendFactor.One
-                                    else BlendFactor.SrcAlpha,
-                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                    operation = BlendOperation.Add
-                                ), alpha = GPUBlendComponent(
-                                    srcFactor = BlendFactor.One,
-                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                    operation = BlendOperation.Add
+        ).use { shaderModule ->
+            device.createRenderPipeline(
+                GPURenderPipelineDescriptor(
+                    vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
+                    fragment = GPUFragmentState(
+                        shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                            GPUColorTargetState(
+                                format = format, blend = GPUBlendState(
+                                    color = GPUBlendComponent(
+                                        srcFactor = if (premultipliedOutput) BlendFactor.One
+                                        else BlendFactor.SrcAlpha,
+                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                        operation = BlendOperation.Add
+                                    ), alpha = GPUBlendComponent(
+                                        srcFactor = BlendFactor.One,
+                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                        operation = BlendOperation.Add
+                                    )
                                 )
                             )
                         )
-                    )
-                ),
-                primitive = GPUPrimitiveState(topology = TriangleList),
+                    ),
+                    primitive = GPUPrimitiveState(topology = TriangleList),
+                )
             )
-        )
+        }
     }
 
     /**
@@ -115,32 +115,33 @@ abstract class Transition {
         // Shared blit pipeline for all transitions
         private val blitPipelines = FormatKeyed { format ->
             val device = WebGpuRenderer.device
-            val shaderModule = device.createShaderModule(
+            device.createShaderModule(
                 GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(BLIT_SHADER))
-            )
-            device.createRenderPipeline(
-                GPURenderPipelineDescriptor(
-                    vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
-                    fragment = GPUFragmentState(
-                        shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                            GPUColorTargetState(
-                                format = format, blend = GPUBlendState(
-                                    color = GPUBlendComponent(
-                                        srcFactor = BlendFactor.One,
-                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                        operation = BlendOperation.Add
-                                    ), alpha = GPUBlendComponent(
-                                        srcFactor = BlendFactor.One,
-                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                        operation = BlendOperation.Add
+            ).use { shaderModule ->
+                device.createRenderPipeline(
+                    GPURenderPipelineDescriptor(
+                        vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
+                        fragment = GPUFragmentState(
+                            shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                                GPUColorTargetState(
+                                    format = format, blend = GPUBlendState(
+                                        color = GPUBlendComponent(
+                                            srcFactor = BlendFactor.One,
+                                            dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                            operation = BlendOperation.Add
+                                        ), alpha = GPUBlendComponent(
+                                            srcFactor = BlendFactor.One,
+                                            dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                            operation = BlendOperation.Add
+                                        )
                                     )
                                 )
                             )
-                        )
-                    ),
-                    primitive = GPUPrimitiveState(topology = TriangleList),
+                        ),
+                        primitive = GPUPrimitiveState(topology = TriangleList),
+                    )
                 )
-            )
+            }
         }
 
         private const val BLIT_SHADER = """
@@ -192,32 +193,33 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         /** As [blitPipeline], but drawing only a sub-rectangle - see [blitCachedRegion]. */
         private val regionPipelines = FormatKeyed { format ->
             val device = WebGpuRenderer.device
-            val shaderModule = device.createShaderModule(
+            device.createShaderModule(
                 GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(REGION_SHADER))
-            )
-            device.createRenderPipeline(
-                GPURenderPipelineDescriptor(
-                    vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
-                    fragment = GPUFragmentState(
-                        shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                            GPUColorTargetState(
-                                format = format, blend = GPUBlendState(
-                                    color = GPUBlendComponent(
-                                        srcFactor = BlendFactor.One,
-                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                        operation = BlendOperation.Add
-                                    ), alpha = GPUBlendComponent(
-                                        srcFactor = BlendFactor.One,
-                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                        operation = BlendOperation.Add
+            ).use { shaderModule ->
+                device.createRenderPipeline(
+                    GPURenderPipelineDescriptor(
+                        vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
+                        fragment = GPUFragmentState(
+                            shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                                GPUColorTargetState(
+                                    format = format, blend = GPUBlendState(
+                                        color = GPUBlendComponent(
+                                            srcFactor = BlendFactor.One,
+                                            dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                            operation = BlendOperation.Add
+                                        ), alpha = GPUBlendComponent(
+                                            srcFactor = BlendFactor.One,
+                                            dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                            operation = BlendOperation.Add
+                                        )
                                     )
                                 )
                             )
-                        )
-                    ),
-                    primitive = GPUPrimitiveState(topology = TriangleList),
+                        ),
+                        primitive = GPUPrimitiveState(topology = TriangleList),
+                    )
                 )
-            )
+            }
         }
 
         private const val REGION_SHADER = """

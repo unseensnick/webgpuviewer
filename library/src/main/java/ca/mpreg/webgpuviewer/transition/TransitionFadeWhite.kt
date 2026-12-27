@@ -40,20 +40,21 @@ object TransitionFadeWhite : Transition() {
 
     private val fadeWhitePipelines = FormatKeyed { format ->
         val device = WebGpuRenderer.device
-        val shaderModule = device.createShaderModule(
+        device.createShaderModule(
             GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(FADE_WHITE_SHADER))
-        )
-        device.createRenderPipeline(
-            GPURenderPipelineDescriptor(
-                vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
-                fragment = GPUFragmentState(
-                    shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                        GPUColorTargetState(format = format)
-                    )
-                ),
-                primitive = GPUPrimitiveState(topology = TriangleList),
+        ).use { shaderModule ->
+            device.createRenderPipeline(
+                GPURenderPipelineDescriptor(
+                    vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
+                    fragment = GPUFragmentState(
+                        shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                            GPUColorTargetState(format = format)
+                        )
+                    ),
+                    primitive = GPUPrimitiveState(topology = TriangleList),
+                )
             )
-        )
+        }
     }
 
     private const val FADE_WHITE_SHADER = """

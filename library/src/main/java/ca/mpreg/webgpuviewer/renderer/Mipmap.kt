@@ -15,15 +15,10 @@ import androidx.webgpu.TextureFormat
 import androidx.webgpu.TextureUsage
 import ca.mpreg.webgpuviewer.renderer.Mipmap.Companion.COPY_ALIGNMENT
 import ca.mpreg.webgpuviewer.renderer.Mipmap.Companion.writable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import java.nio.ByteBuffer
 import kotlin.math.ceil
 import kotlin.math.min
-import kotlin.time.Duration.Companion.milliseconds
 
 class Mipmap(
     val width: Int,
@@ -186,7 +181,7 @@ class Mipmap(
     fun release(column: Int, row: Int) {
         val i = row * tilesCols + column
         val flags = allocated ?: return
-        if (!flags[i]) return
+        if (!flags[i] || !WebGpuRenderer.isAvailable) return
         // Destroyed after the queue's work with it completes.
         textureViews[i].close()
         textures[i].destroyAndRelease()
@@ -230,6 +225,7 @@ class Mipmap(
 
                 // Unyielded driver work - not on the back of the chunk just uploaded.
                 yield()
+                WebGpuRenderer.requireAvailable()
                 if (checkOom) device.pushErrorScope(ErrorFilter.OutOfMemory)
                 val texture = device.createTexture(
                     GPUTextureDescriptor(
@@ -254,6 +250,7 @@ class Mipmap(
                     row += rows
                     if (System.nanoTime() - sliceStart >= UPLOAD_SLICE_NANOS) {
                         yield()
+                        WebGpuRenderer.requireAvailable()
                         sliceStart = System.nanoTime()
                     }
                 }
@@ -327,19 +324,8 @@ class Mipmap(
     }
 
     /** popErrorScope only resolves while events are processed - pump them until it does. */
-    private suspend fun popErrorScopePumped(): Int = coroutineScope {
-        val pump = launch {
-            while (isActive) {
-                WebGpuRenderer.instance.processEvents()
-                delay(1.milliseconds)
-            }
-        }
-        try {
-            device.popErrorScope()
-        } finally {
-            pump.cancel()
-        }
-    }
+    private suspend fun popErrorScopePumped(): Int =
+        ErrorScopes.pumpingEvents { device.popErrorScope() }
 
     internal fun cleanup() {
         cachedQuad = null
@@ -352,10 +338,10 @@ class Mipmap(
         // release a handle that is already gone - they are just cleared.
         // Not the placeholder a [writable] level's empty tiles share.
         val flags = allocated
-        textureViews.forEachIndexed { i, view -> if (flags == null || flags[i]) view.close() }
+        textureViews.forEachIndexed { i, view -> if (WebGpuRenderer.isAvailable && (flags == null || flags[i])) view.close() }
         textureViews.clear()
         tileViews.clear()
-        textures.forEachIndexed { i, tex -> if (flags == null || flags[i]) tex.destroyAndRelease() }
+        textures.forEachIndexed { i, tex -> if (WebGpuRenderer.isAvailable && (flags == null || flags[i])) tex.destroyAndRelease() }
         textures.clear()
         tiles.clear()
         allocated = null
@@ -397,6 +383,7 @@ class Mipmap(
                     // As [upload]: a yield per chunk held an update to about a chunk per frame.
                     if (System.nanoTime() - sliceStart >= UPLOAD_SLICE_NANOS) {
                         yield()
+                        WebGpuRenderer.requireAvailable()
                         sliceStart = System.nanoTime()
                     }
                 }
@@ -457,7 +444,7 @@ class Mipmap(
                 GPUTexelCopyBufferLayout(offset = 0, bytesPerRow = spanBytes, rowsPerImage = rows)
         }
 
-        device.queue.writeTexture(
+        WebGpuRenderer.queue.writeTexture(
             dataLayout = layout,
             data = data,
             destination = GPUTexelCopyTextureInfo(

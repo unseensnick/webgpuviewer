@@ -28,34 +28,35 @@ import java.nio.ByteOrder
 private val device get() = WebGpuRenderer.device
 
 private val pipelines = FormatKeyed { format ->
-    val shaderModule = device.createShaderModule(
+    device.createShaderModule(
         GPUShaderModuleDescriptor(
             shaderSourceWGSL = GPUShaderSourceWGSL(RECT_SHADER)
         )
-    )
-    device.createRenderPipeline(
-        GPURenderPipelineDescriptor(
-            vertex = GPUVertexState(module = shaderModule, entryPoint = "vs_main"),
-            fragment = GPUFragmentState(
-                module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                    GPUColorTargetState(
-                        format = format, blend = GPUBlendState(
-                            color = GPUBlendComponent(
-                                srcFactor = BlendFactor.SrcAlpha,
-                                dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                operation = BlendOperation.Add
-                            ), alpha = GPUBlendComponent(
-                                srcFactor = BlendFactor.One,
-                                dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                operation = BlendOperation.Add
+    ).use { shaderModule ->
+        device.createRenderPipeline(
+            GPURenderPipelineDescriptor(
+                vertex = GPUVertexState(module = shaderModule, entryPoint = "vs_main"),
+                fragment = GPUFragmentState(
+                    module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                        GPUColorTargetState(
+                            format = format, blend = GPUBlendState(
+                                color = GPUBlendComponent(
+                                    srcFactor = BlendFactor.SrcAlpha,
+                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                    operation = BlendOperation.Add
+                                ), alpha = GPUBlendComponent(
+                                    srcFactor = BlendFactor.One,
+                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                    operation = BlendOperation.Add
+                                )
                             )
                         )
                     )
-                )
-            ),
-            primitive = GPUPrimitiveState(topology = PrimitiveTopology.TriangleList)
+                ),
+                primitive = GPUPrimitiveState(topology = PrimitiveTopology.TriangleList)
+            )
         )
-    )
+    }
 }
 
 private const val RECT_SHADER = """

@@ -31,14 +31,14 @@ internal object ErrorScopes {
             object : GPURequestCallback<Int> {
                 override fun onResult(result: Int) {
                     pending.decrementAndGet()
-                    if (result != ErrorType.NoError) onError(result)
+                    if (WebGpuRenderer.isAvailable && result != ErrorType.NoError) onError(result)
                 }
 
                 // Caught errors arrive here, not in onResult; anything else is a lost device failing
                 // every pending pop.
                 override fun onError(exception: Exception) {
                     pending.decrementAndGet()
-                    if (exception is WebGpuRuntimeException) onError(errorType(exception))
+                    if (WebGpuRenderer.isAvailable && exception is WebGpuRuntimeException) onError(errorType(exception))
                 }
             })
     }
@@ -70,12 +70,14 @@ internal object ErrorScopes {
     suspend fun <T> pumpingEvents(block: suspend () -> T): T = coroutineScope {
         val pump = launch {
             while (isActive) {
+                WebGpuRenderer.requireAvailable()
                 WebGpuRenderer.instance.processEvents()
                 delay(1.milliseconds)
             }
         }
         try {
-            block()
+            WebGpuRenderer.requireAvailable()
+            block().also { WebGpuRenderer.requireAvailable() }
         } finally {
             pump.cancel()
         }

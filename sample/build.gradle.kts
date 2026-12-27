@@ -48,6 +48,6 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
-    implementation("ca.mpreg:imagedecoder:6")
+    implementation("ca.mpreg:imagedecoder:19")
     implementation(libs.androidx.webgpu)
 }

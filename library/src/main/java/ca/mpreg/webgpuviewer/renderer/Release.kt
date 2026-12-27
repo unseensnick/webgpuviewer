@@ -6,7 +6,6 @@ import androidx.webgpu.GPUBuffer
 import androidx.webgpu.GPUCommandEncoder
 import androidx.webgpu.GPUComputePassEncoder
 import androidx.webgpu.GPUComputePipeline
-import androidx.webgpu.GPUQueue
 import androidx.webgpu.GPURenderPassEncoder
 import androidx.webgpu.GPURenderPipeline
 import androidx.webgpu.GPUTexture
@@ -63,12 +62,10 @@ internal fun GPUTexture.destroyAndRelease() {
     close()
 }
 
-/** Finishes and submits [encoder], then drops it and its command buffer. */
-internal fun GPUQueue.submitAndRelease(encoder: GPUCommandEncoder) {
-    val commands = encoder.finish()
-    submit(arrayOf(commands))
-    commands.close()
-    encoder.close()
+/** The caller owns the encoder. The command buffer belongs only to this submit. */
+internal fun GPUCommandEncoder.submit() {
+    WebGpuRenderer.requireAvailable()
+    finish().use { WebGpuRenderer.queue.submit(arrayOf(it)) }
 }
 
 // Each getBindGroupLayout call returns a new native reference.
