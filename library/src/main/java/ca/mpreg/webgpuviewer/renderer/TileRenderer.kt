@@ -248,18 +248,19 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
         // At most one partial tile at each axis beyond ceil(viewport / tile). Reserve the
         // prefetch ring only when it also fits. Visible content takes priority over panning.
-        internal fun fits(side: Int, width: Int, height: Int, size: Int, ring: Int): Boolean {
+        internal fun fits(side: Int, width: Int, height: Int, size: Int, ring: Int, pages: Int = 1): Boolean {
             val across = side / size
             val cols = (width + size - 1) / size + 1 + 2 * ring
-            val rows = (height + size - 1) / size + 1 + 2 * ring
+            // Each boundary crossing a row needs a separate slot for each adjacent page.
+            val rows = (height + size - 1) / size + pages.coerceAtLeast(1) + 2 * ring
             return cols.toLong() * rows <= across.toLong() * across
         }
 
-        internal fun fittingSize(side: Int, width: Int, height: Int, preferred: Int): Int {
+        internal fun fittingSize(side: Int, width: Int, height: Int, preferred: Int, pages: Int = 1): Int {
             for (ring in 1 downTo 0) {
                 for (index in TILE_SIZES.indices.reversed()) {
                     val size = TILE_SIZES[index]
-                    if (size <= preferred && fits(side, width, height, size, ring)) return size
+                    if (size <= preferred && fits(side, width, height, size, ring, pages)) return size
                 }
             }
             return MIN_TILE_SIZE
@@ -502,13 +503,17 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
     private val availableSide get() = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
 
+    // Read the live atlas only on the render thread. UI prefetch can use the preferred size.
+    var continuousPages = 1
+    private val gridSize get() =
+        fittingSize(availableSide, viewportWidth, viewportHeight, preferredTileSize, continuousPages)
+
     /**
      * The size grids are cut at from now on, chosen by [reconsiderTileSize] from measured cost.
      * A grid adopts it on its next draw, through the same wipe a scale change goes through, so
      * this never disturbs one mid-gesture.
      */
     var preferredTileSize = MIN_TILE_SIZE
-        get() = fittingSize(availableSide, viewportWidth, viewportHeight, field)
         set(value) {
             field = value.coerceIn(MIN_TILE_SIZE, SLAB_SIZE)
         }
@@ -1184,7 +1189,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
 
     private fun newGrid(page: ImagePage.ImageSingle, pageScale: Float) =
-        PageTiles(pageScale, page, preferredTileSize)
+        PageTiles(pageScale, page, gridSize)
 
     /**
      * Release the grid longest without a draw, to get whole slabs back. Never one on screen: its
@@ -1717,7 +1722,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
         if (left + right <= 0f || top + bottom <= 0f) return null
 
-        val margin = if (fits(availableSide, dstWidth, dstHeight, tileSize, 1)) ts else 0f
+        val margin = if (fits(availableSide, dstWidth, dstHeight, tileSize, 1, continuousPages)) ts else 0f
         val wantL = max(-anchorX - margin, -left)
         val wantR = min(dstWidth - anchorX + margin, right)
         val wantT = max(-anchorY - margin, centerYOffset - top)
@@ -1833,7 +1838,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val st = pages[page] ?: return null
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
         if (st.contentVersion != versionOf(page) || st.scale != a.pageScale ||
-            st.tileSize != preferredTileSize
+            st.tileSize != gridSize
         ) return emptySet()
         val gp = gridPlacement(
             page, dst.width, dst.height, a.anchorX, a.anchorY, 0f, a.pageScale, st.tileSize
@@ -1871,13 +1876,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val st = pages.getOrPut(page) { newGrid(page, a.pageScale) }
 
         val version = versionOf(page)
-        if (st.scale != a.pageScale || st.tileSize != preferredTileSize ||
+        if (st.scale != a.pageScale || st.tileSize != gridSize ||
             st.contentVersion != version
         ) {
             releaseTiles(st)
             st.pending.clear()
             st.scale = a.pageScale
-            st.tileSize = preferredTileSize
+            st.tileSize = gridSize
             st.contentVersion = version
             st.atCapacity = false
         }
@@ -2109,7 +2114,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         val version = versionOf(page)
         if (st.scale != pageScale || st.centerYOffset != centerYOffset ||
-            st.tileSize != preferredTileSize || st.contentVersion != version
+            st.tileSize != gridSize || st.contentVersion != version
         ) {
             // A changed centerYOffset at fixed scale means a placeholder corrected its guessed
             // height - invalidate the same way a scale change does. A changed preferred size
@@ -2122,7 +2127,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
             st.pending.clear()
             st.scale = pageScale
-            st.tileSize = preferredTileSize
+            st.tileSize = gridSize
             st.contentVersion = version
             st.atCapacity = false
             st.stable = false

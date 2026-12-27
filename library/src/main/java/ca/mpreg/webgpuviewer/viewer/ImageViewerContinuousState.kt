@@ -667,6 +667,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
 
     override fun tilesComplete(snapshot: Any): Boolean {
         val s = snapshot as? ContinuousRenderSnapshot ?: return super.tilesComplete(snapshot)
+        tiles.continuousPages = s.pages.size
         // Not `all`, which stops at the first miss: every page's tiles are queued.
         return s.pages.map { vp ->
             val page = tiled(vp.page) ?: return@map true
@@ -908,6 +909,7 @@ class ImageViewerContinuousState : ImageViewerState(isVertical = true) {
         encoder: GPUCommandEncoder, texture: GPUTexture, snapshot: Any
     ) {
         val s = snapshot as ContinuousRenderSnapshot
+        tiles.continuousPages = s.pages.size
         tiles.newFrame()
         // Still clear: the swapchain rotates buffers, so leaving it would show a stale frame.
         if (s.pages.isEmpty()) {

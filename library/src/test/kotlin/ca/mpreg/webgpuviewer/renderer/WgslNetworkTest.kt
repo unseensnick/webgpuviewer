@@ -83,6 +83,21 @@ fn main() { levels = vec4<f32>(f32(hist[0])); }
     }
 
     @Test
+    fun continuousPagesDoNotShareSlotsAcrossTheirBoundary() {
+        val size = TileRenderer.fittingSize(2560, 1440, 3200, 512, pages = 6)
+        assertEquals(128, size)
+        // Six 534px pages, centred horizontally. A row straddling pages is cut twice.
+        val rows = (0 until 6).sumOf { i ->
+            val start = 534 * i
+            val end = minOf(3200, start + 534)
+            (end + size - 1) / size - start / size
+        }
+        val columns = 2 * ((720 + size - 1) / size)
+        assertEquals(360, rows * columns)
+        assertTrue(rows * columns <= (2560 / size) * (2560 / size))
+    }
+
+    @Test
     fun atlasStaysWithinPhysicalBudget() {
         for (hdr in listOf(false, true)) {
             val format = if (hdr) androidx.webgpu.TextureFormat.RGBA16Float else androidx.webgpu.TextureFormat.RGBA8Unorm
