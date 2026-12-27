@@ -248,6 +248,25 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             val requested = ceil(sqrt(tiles.toDouble()) * TILE_SIZE / SLAB_SIZE).toInt()
             return requested.coerceIn(minSide, maxSide) * SLAB_SIZE
         }
+        // At most one partial tile at each axis beyond ceil(viewport / tile). Reserve the
+        // prefetch ring only when it also fits. Visible content takes priority over panning.
+        internal fun fits(side: Int, width: Int, height: Int, size: Int, ring: Int): Boolean {
+            val across = side / size
+            val cols = (width + size - 1) / size + 1 + 2 * ring
+            val rows = (height + size - 1) / size + 1 + 2 * ring
+            return cols.toLong() * rows <= across.toLong() * across
+        }
+
+        internal fun fittingSize(side: Int, width: Int, height: Int, preferred: Int): Int {
+            for (ring in 1 downTo 0) {
+                for (index in TILE_SIZES.indices.reversed()) {
+                    val size = TILE_SIZES[index]
+                    if (size <= preferred && fits(side, width, height, size, ring)) return size
+                }
+            }
+            return MIN_TILE_SIZE
+        }
+
         private const val MIN_CACHE_BYTES = 16 * 1024 * 1024
         private const val MAX_CACHE_BYTES = 64 * 1024 * 1024
 
@@ -488,7 +507,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * A grid adopts it on its next draw, through the same wipe a scale change goes through, so
      * this never disturbs one mid-gesture.
      */
+    private val availableSide get() = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
+
     var preferredTileSize = MIN_TILE_SIZE
+        get() = fittingSize(availableSide, viewportWidth, viewportHeight, field)
         set(value) {
             field = value.coerceIn(MIN_TILE_SIZE, SLAB_SIZE)
         }
@@ -1304,7 +1326,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
         }
         // Their slots come back two frames on.
-        if (retired) invalidate()
+        if (retired) {
+            invalidate()
+        } else if (tx in st.txMin..st.txMax && ty in st.tyMin..st.tyMax && !st.atCapacity) {
+            // Multiple pages can still need more than the atlas. Present completed tiles
+            // over the live image instead of waiting forever for the last visible slot.
+            st.atCapacity = true
+            invalidate()
+        }
         return -1
     }
 
@@ -1355,6 +1384,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         var clipB = 0f
 
         /** True once the scale has held for two consecutive frames; gates generation. */
+        var atCapacity = false
         var stable = false
 
         /** Wanted range the stale sweep last ran against - see [drawCore]'s sweep. */
@@ -1550,7 +1580,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // only: this is the one point in a frame where no caller holds a grid, and tearing one
         // down mid-draw leaves the caller drawing from destroyed buffers - a segfault.
         atlasOrNull?.let { existing ->
-            if (existing.format != Hdr.frameFormat) {
+            if (existing.format != Hdr.frameFormat ||
+                existing.side < atlasSide(budgetTiles(), Hdr.frameFormat)
+            ) {
                 pages.values.forEach { it.destroyAll(existing) }
                 pages.clear()
                 existing.destroy()
@@ -1685,10 +1717,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
         if (left + right <= 0f || top + bottom <= 0f) return null
 
-        val wantL = max(-anchorX - ts, -left)
-        val wantR = min(dstWidth - anchorX + ts, right)
-        val wantT = max(-anchorY - ts, centerYOffset - top)
-        val wantB = min(dstHeight - anchorY + ts, centerYOffset + bottom)
+        val margin = if (fits(availableSide, dstWidth, dstHeight, tileSize, 1)) ts else 0f
+        val wantL = max(-anchorX - margin, -left)
+        val wantR = min(dstWidth - anchorX + margin, right)
+        val wantT = max(-anchorY - margin, centerYOffset - top)
+        val wantB = min(dstHeight - anchorY + margin, centerYOffset + bottom)
 
         val snapX = round(anchorX)
         val snapY = round(anchorY)
@@ -2090,6 +2123,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             st.scale = pageScale
             st.tileSize = preferredTileSize
             st.contentVersion = version
+            st.atCapacity = false
             st.stable = false
             invalidate()
         } else {
@@ -2184,7 +2218,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
 
         if (st.pending.isNotEmpty()) schedule()
-        return covered
+        if (covered) st.atCapacity = false
+        return covered || (pass == null && st.atCapacity)
     }
 
     /**
@@ -3485,7 +3520,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private val tilePixelBytes get() = pixelBytes(atlasOrNull?.format ?: Hdr.frameFormat)
     private val maxTileBytes: Long
         get() {
-            val side = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
+            val side = availableSide
             return side.toLong() * side * tilePixelBytes
         }
 

@@ -71,6 +71,18 @@ fn main() { levels = vec4<f32>(f32(hist[0])); }
     }
 
     @Test
+    fun visibleHdrTilesFitBeforePrefetch() {
+        val side = TileRenderer.atlasSide(198, androidx.webgpu.TextureFormat.RGBA16Float)
+        assertEquals(2560, side)
+        for ((w, h) in listOf(1440 to 3200, 3200 to 1440, 2256 to 2504, 1080 to 2400)) {
+            val size = TileRenderer.fittingSize(side, w, h, 512)
+            assertTrue(TileRenderer.fits(side, w, h, size, 0))
+        }
+        assertTrue(!TileRenderer.fits(side, 1440, 3200, 512, 0))
+        assertTrue(!TileRenderer.fits(side, 1440, 3200, 256, 1))
+    }
+
+    @Test
     fun atlasStaysWithinPhysicalBudget() {
         for (hdr in listOf(false, true)) {
             val format = if (hdr) androidx.webgpu.TextureFormat.RGBA16Float else androidx.webgpu.TextureFormat.RGBA8Unorm
