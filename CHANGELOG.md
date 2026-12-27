@@ -3,7 +3,9 @@
 What each release of this fork adds on top of the upstream release it is built on. Upstream's own
 changes are in [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer).
 
-## [Unreleased]
+## [61.1.0] - 2026-12-27
+
+Built on upstream 61.
 
 ### Added
 
@@ -17,6 +19,8 @@ changes are in [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer)
   The tile atlas can now be cleared on the GPU before its first partial copy.
 - **Recoverable rendering failures retry up to ten times.** The host can distinguish an
   unfinished layout from a lost device, a broken surface or exhausted retries.
+- **A surface lost while the app is away is rebuilt instead of ending the session.** The old one is
+  fully retired before its window is used again, which could otherwise take down the whole device.
 - **Turning pages and leaving a viewer releases GPU resources more reliably.** Cancelled uploads,
   animations, pending timing measurements and failed submissions now release their resources.
   The previous display refresh mode is restored when the viewer leaves the screen.
