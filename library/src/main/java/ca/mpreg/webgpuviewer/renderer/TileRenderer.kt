@@ -95,6 +95,9 @@ import kotlin.math.round
 import kotlin.math.sqrt
 import kotlin.time.Duration.Companion.milliseconds
 
+/** Never [versionOf] a page: tiles cut with inputs since changed - see [TileRenderer.checkInputs]. */
+private const val INPUTS_CHANGED = Long.MIN_VALUE
+
 /**
  * What a tile's content depends on besides placement: [ImagePage.ImageSingle.contentVersion] and
  * [ImagePage.ImageSingle.filterSeed].
@@ -1359,7 +1362,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         val destroyed get() = page.destroyed
 
+        // The inputs and version tiles were cut with, once asked for - see [checkInputs].
+        var inputsKey: Any? = null
+        var inputsVersion = 0L
+        var inputsCut = false
+
         fun destroyAll(atlas: TileAtlas?) {
+            inputsKey = null
+            inputsCut = false
             tiles.values.forEach { atlas?.release(tileSize, it.atlasOrigin) }
             tiles.clear()
             stale?.destroy(atlas)
@@ -2041,7 +2051,12 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             // A changed centerYOffset at fixed scale means a placeholder corrected its guessed
             // height - invalidate the same way a scale change does. A changed preferred size
             // rides the same path: this is the one moment a grid can be re-cut for free.
-            if (st.contentVersion == version) retireTiles(st) else releaseTiles(st)
+            // New inputs leave the old tiles right to show meanwhile; new content doesn't.
+            if (st.contentVersion == version || st.contentVersion == INPUTS_CHANGED) {
+                retireTiles(st)
+            } else {
+                releaseTiles(st)
+            }
             st.pending.clear()
             st.scale = pageScale
             st.tileSize = preferredTileSize
@@ -2752,10 +2767,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                     } finally {
                         pass.endAndRelease()
                     }
+                    val images = ArrayList<Image>(2)
+                    st.page.forEachImage { image, _, _ -> images.add(image) }
+                    checkInputs(st, images)
                     tiles.encode(
                         encoder,
                         st.scale,
-                        filterPlacement(st, sourceScale, originX - halo, originY - halo),
+                        filterPlacement(st, sourceScale, originX - halo, originY - halo, images),
                         if (run != null && mode.detailed) timestamps?.querySet else null
                     )
                 } else {
@@ -3419,7 +3437,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * pixel; [x]/[y] is the input's first pixel from the grid's anchor.
      */
     private fun filterPlacement(
-        st: PageTiles, sourceScale: Float, x: Float, y: Float
+        st: PageTiles, sourceScale: Float, x: Float, y: Float, images: List<Image> = emptyList(),
     ): FilterPlacement {
         val (left, right) = pageHorizontalExtent(st.page, st.scale)
         val height = st.scale * st.page.height
@@ -3433,7 +3451,23 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             st.scale / sourceScale,
             st.tileSize.toFloat(),
             st.page.filterSeed,
+            images,
         )
+    }
+
+    /**
+     * Marks [st]'s page stale if what its tile filters' pre-passes depend on in [images] changed
+     * since its tiles were cut, such as one side of a spread loading later.
+     */
+    private fun checkInputs(st: PageTiles, images: List<Image>) {
+        val key = tilesFilters.inputsKey(st.scale, images)
+        val version = st.contentVersion
+        if (st.inputsCut && st.inputsVersion == version && st.inputsKey != key) {
+            st.contentVersion = INPUTS_CHANGED
+        }
+        st.inputsKey = key
+        st.inputsVersion = version
+        st.inputsCut = true
     }
 
     /** What the budgeted tiles come to - the area every tile size is held to, whatever its own. */

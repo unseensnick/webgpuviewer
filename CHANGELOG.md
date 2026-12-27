@@ -3,6 +3,14 @@
 What each release of this fork adds on top of the upstream release it is built on. Upstream's own
 changes are in [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer).
 
+## [Unreleased]
+
+### Added
+
+- **Filters can measure the whole image before adjusting individual tiles.** Upstream 61 adds
+  `//!REDUCE` and `//!ONCE` passes for measurements such as histograms. A tile filter can use
+  the same levels across a spread, even when one page loads later.
+
 ## [60.1.0] - 2026-11-30
 
 Built on upstream 60. The fork's own changes are as in 58.1.6; upstream 59 and 60 bring:
