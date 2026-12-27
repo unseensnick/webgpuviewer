@@ -681,7 +681,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     private var activeQueries: GPUQuerySet? = null
     private val timestampQuerySet: GPUQuerySet?
         get() {
-            if (!timestampsSupported) return null
+            if (!WebGpuRenderer.isAvailable || !timestampsSupported) return null
             return activeQueries ?: device.createQuerySet(
                 GPUQuerySetDescriptor(type = QueryType.Timestamp, count = 16)
             ).also { activeQueries = it }
@@ -905,7 +905,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
 
         // Without timestamps nothing probes other sizes to compare.
-        if (staged || timestampQuerySet == null) {
+        if (staged || !timestampsSupported) {
             // Frozen comparison or not, a size must be able to climb back: a slow start would
             // otherwise pin the smallest.
             if (current < TILE_SIZES.lastIndex && !climbFailed[current] &&
@@ -2383,7 +2383,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // Nothing to choose between while [reconsiderTileSize] is frozen, and this would measure
         // the wrong thing anyway: it renders the plain way, with no sampler in the middle.
         if (staged) return null
-        val queries = timestampQuerySet ?: return null
         val index = TILE_SIZES.indices.firstOrNull {
             TILE_SIZES[it] != preferredTileSize && tileSamples[it] < TILE_SIZE_SAMPLES &&
                     probeAttempts[it] < 2 * TILE_SIZE_SAMPLES
@@ -2395,6 +2394,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             it.stable && !it.destroyed && it.page.hasUploadedImage
         } ?: return null
 
+        val queries = timestampQuerySet ?: return null
         probeAttempts[index]++
         val pool = atlas
         val timing = submitTimed { encoder, timing ->
@@ -2426,7 +2426,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      */
     private fun probeBlockSize(measurementScope: CoroutineScope): Job? {
         if (!imageChain.isActive) return null
-        val queries = timestampQuerySet ?: return null
         val st = pages.values.lastOrNull {
             it.stable && !it.destroyed && it.page.hasUploadedImage && imageChain.runsAt()
         } ?: return null
@@ -2441,6 +2440,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                 BLOCK_SIZES[it] != imageChain.blockSize && blockSamples[it] < TILE_SIZE_SAMPLES &&
                         blockProbeAttempts[it] < 2 * TILE_SIZE_SAMPLES
             } ?: return null
+            val queries = timestampQuerySet ?: return null
             val blockSize = BLOCK_SIZES[index]
             blockProbeAttempts[index]++
 
@@ -2498,7 +2498,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         workerActive = true
         workerScope.launch {
             try {
-                while (true) {
+                // A measurement may have suspended across cleanup. Never restart work
+                // or allocate a new query set until another surface supplies live pages.
+                while (pages.isNotEmpty() && WebGpuRenderer.isAvailable) {
                     if (!timestampsSupported) {
                         try {
                             awaitPumped { WebGpuRenderer.queue.onSubmittedWorkDone() }
@@ -2508,6 +2510,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                             Log.w(TAG, "Tile queue unavailable: ${e.message}")
                             break
                         }
+                        if (pages.isEmpty() || !WebGpuRenderer.isAvailable) break
                         timeNextSubmit = true
                     }
                     var spentNs = 0.0
@@ -3332,6 +3335,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val result = timing.result
         val timestamps = try {
             awaitPumped { result.mapAndAwait(MapMode.Read, 0, bytes.toLong()) }
+            if (!WebGpuRenderer.isAvailable) return
             val mapped = result.getConstMappedRange(0, bytes.toLong())
             mapped.order(ByteOrder.nativeOrder())
             LongArray(bytes / 8) { mapped.getLong(it * 8) }.also { result.unmap() }
