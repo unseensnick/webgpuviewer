@@ -256,8 +256,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             return cols.toLong() * rows <= across.toLong() * across
         }
 
-        internal fun fittingSize(side: Int, width: Int, height: Int, pages: Int = 1): Int =
-            TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) } ?: MIN_TILE_SIZE
+        internal fun fittingSize(side: Int, width: Int, height: Int, pages: Int = 1): Int {
+            // Keep a row ready for the next scroll when possible. A larger tile that only
+            // covers today's viewport would have to start from the preview at every edge.
+            if (pages > 1) {
+                TILE_SIZES.lastOrNull { fits(side, width, height, it, 1, pages) }?.let { return it }
+            }
+            return TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) } ?: MIN_TILE_SIZE
+        }
 
         private const val MIN_CACHE_BYTES = 16 * 1024 * 1024
         private const val MAX_CACHE_BYTES = 64 * 1024 * 1024
@@ -498,6 +504,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
     // Zero for a paged viewer. A strip needs room for the next page before its edge arrives.
     var continuousPages = 0
+        set(value) {
+            field = value
+            // No active grid to disrupt. A fresh strip need not carry a dense strip's reserve.
+            if (value == 0) reservedPages = 0
+        }
     private var viewportSide = 0
     private var reservedPages = 0
     private var tileLimit = SLAB_SIZE
@@ -510,10 +521,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         viewportHeight = height
         val side = availableSide
         val pages = if (continuousPages == 0) 1 else maxOf(2, continuousPages)
-        if (!resized && side == viewportSide && pages <= reservedPages) return
+        val fresh = resized || side != viewportSide || reservedPages == 0
+        if (!fresh && pages <= reservedPages) return
         viewportSide = side
         reservedPages = pages
-        tileLimit = fittingSize(side, width, height, pages)
+        val limit = fittingSize(side, width, height, pages)
+        // Losing the last viable margin must not promote a larger grid while scrolling.
+        tileLimit = if (fresh) limit else minOf(tileLimit, limit)
         if (preferredTileSize > tileLimit) {
             preferredTileSize = tileLimit
             climbedFrom = -1
@@ -3301,8 +3315,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
             if (!timed) return null
             val made = blocks()
+            // A queued timing job can start after the page has been re-cut at a new size.
+            val tileSize = st.tileSize
             return measurementScope.launch {
-                measureSubmitted(submitted, st.tileSize, made, blockSize)
+                measureSubmitted(submitted, tileSize, made, blockSize)
             }
         }
 

@@ -162,8 +162,27 @@ class ViewerLifetimeTest {
             tiles.preferredTileSize
         }
         assertEquals(List(6) { 128 }, sizes)
-        // A different viewport can use larger tiles again.
-        tiles.setViewport(1080, 2400)
+        // Two pages fit with a margin. Three can only fit without one, which would otherwise
+        // make a larger edge-to-edge grid eligible halfway through the scroll.
+        for (pages in listOf(2, 3, 2)) {
+            tiles.continuousPages = pages
+            tiles.setViewport(1536, 2816)
+            repeat(8) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+            assertEquals(128, tiles.preferredTileSize)
+        }
+        // A different viewport can use larger tiles again, until a dense strip needs room.
+        tiles.setViewport(1080, 1920)
+        repeat(8) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+        assertEquals(256, tiles.preferredTileSize)
+        for (pages in listOf(5, 2, 1)) {
+            tiles.continuousPages = pages
+            tiles.setViewport(1080, 1920)
+            repeat(8) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+            assertEquals(128, tiles.preferredTileSize)
+        }
+        tiles.continuousPages = 0
+        tiles.continuousPages = 1
+        tiles.setViewport(1080, 1920)
         repeat(8) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
         assertEquals(256, tiles.preferredTileSize)
     }

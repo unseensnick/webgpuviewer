@@ -83,6 +83,26 @@ fn main() { levels = vec4<f32>(f32(hist[0])); }
     }
 
     @Test
+    fun aStripKeepsPrefetchWhenAnyGridCanAffordIt() {
+        // A single paged image keeps its larger grid.
+        assertEquals(512, TileRenderer.fittingSize(3072, 1080, 2408))
+        for (pages in 2..3) {
+            val size = TileRenderer.fittingSize(3072, 1080, 2408, pages)
+            assertEquals(256, size)
+            assertTrue(TileRenderer.fits(3072, 1080, 2408, size, 1, pages))
+
+            val fold = TileRenderer.fittingSize(2560, 1856, 2160, pages)
+            assertEquals(128, fold)
+            assertTrue(TileRenderer.fits(2560, 1856, 2160, fold, 1, pages))
+
+            val tall = TileRenderer.fittingSize(2560, 1440, 3200, pages)
+            assertEquals(128, tall)
+            assertTrue(TileRenderer.fits(2560, 1440, 3200, tall, 0, pages))
+            assertTrue(!TileRenderer.fits(2560, 1440, 3200, tall, 1, pages))
+        }
+    }
+
+    @Test
     fun continuousPagesDoNotShareSlotsAcrossTheirBoundary() {
         val size = TileRenderer.fittingSize(2560, 1440, 3200, pages = 6)
         assertEquals(128, size)
