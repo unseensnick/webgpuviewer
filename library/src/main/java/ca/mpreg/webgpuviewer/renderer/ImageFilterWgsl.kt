@@ -28,7 +28,6 @@ import androidx.webgpu.GPUTextureView
 import androidx.webgpu.TextureFormat
 import androidx.webgpu.TextureUsage
 import ca.mpreg.webgpuviewer.renderer.ImageFilterWgsl.Companion.TEST_SIDE
-import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.coroutines.EmptyCoroutineContext
@@ -137,7 +136,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
     suspend fun validate() {
         if (!WebGpuRenderer.isAvailable) return
         val scale = TEST_SCALES.firstOrNull { applies(it) } ?: return
-        val error = withContext(WebGpuRenderer.dispatcher) {
+        val error = WebGpuRenderer.onDispatcher { _ ->
             ErrorScopes.pumpingEvents {
                 forgetReplacedDevice()
                 try {
@@ -145,7 +144,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
                         if (error != null) pipelines.values.forEach { ComputePipelines.evict(it) }
                     }
                 } finally {
-                    cleanup()
+                    if (WebGpuRenderer.isAvailable) cleanup()
                 }
             }
         }
@@ -202,7 +201,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
                     if (error == null) error = message
                 }
             } finally {
-                release(owned)
+                if (WebGpuRenderer.isAvailable) release(owned)
             }
         }
         return error

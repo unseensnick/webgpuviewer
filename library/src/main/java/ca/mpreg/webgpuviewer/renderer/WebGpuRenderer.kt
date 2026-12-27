@@ -270,6 +270,8 @@ class WebGpuRenderer {
             requireAvailable()
             return withContext(dispatcher) {
                 mutex.withLock {
+                    // Loss can arrive while this work waits for the dispatcher or a frame.
+                    requireAvailable()
                     block(this, device)
                 }
             }
@@ -291,6 +293,7 @@ class WebGpuRenderer {
         suspend fun <R> onDispatcher(block: suspend CoroutineScope.(GPUDevice) -> R): R {
             requireAvailable()
             return withContext(dispatcher) {
+                requireAvailable()
                 block(this, device)
             }
         }
@@ -381,7 +384,7 @@ class WebGpuRenderer {
 
         val initSurface = initSurface@{
             // A cleanup queued first let [pending] go; a surface from it would leak.
-            if (surface != null || pendingSurface !== pending) return@initSurface
+            if (!isAvailable || surface != null || pendingSurface !== pending) return@initSurface
             var created: GPUSurface? = null
             try {
                 window = windowFromSurface(pending)
@@ -431,6 +434,7 @@ class WebGpuRenderer {
         val startTime = if (profilingEnabled) System.nanoTime() else 0L
 
         mutex.withLock {
+            if (!isAvailable) return FrameResult.Unavailable
             // Only [init]/[resize] can build one, so a redraw alone accomplishes nothing.
             // A stale surface from before a resize shrunk below this would otherwise still reach
             // getCurrentTexture - [createSurface]/[reconfigure] refuse to configure one this small.
@@ -492,15 +496,20 @@ class WebGpuRenderer {
 
             val result = try {
                 presentFrame {
-                    device.createCommandEncoder().use { encoder ->
+                    val encoder = device.createCommandEncoder()
+                    try {
                         fn(encoder, filters.beginFrame(texture))
+                        if (!isAvailable) return FrameResult.Unavailable
                         filters.endFrame(encoder, texture)
                         encoder.submit()
+                    } finally {
+                        if (isAvailable) encoder.close()
                     }
+                    if (!isAvailable) return FrameResult.Unavailable
                     surface.present()
                 }
             } finally {
-                texture.close()
+                if (isAvailable) texture.close()
             }
             surfaceFailure = if (result == FrameResult.Unavailable) "render out of memory" else null
             if (result != FrameResult.Drawn) return result

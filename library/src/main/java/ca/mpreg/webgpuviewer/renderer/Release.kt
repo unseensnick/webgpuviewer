@@ -64,6 +64,7 @@ internal fun GPUTexture.destroyAndRelease() {
 
 /** The caller owns the encoder. The command buffer belongs only to this submit. */
 internal fun GPUCommandEncoder.submit() {
+    WebGpuRenderer.requireAvailable()
     finish().use { WebGpuRenderer.queue.submit(arrayOf(it)) }
 }
 

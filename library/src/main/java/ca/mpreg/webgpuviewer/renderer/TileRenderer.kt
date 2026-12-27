@@ -81,9 +81,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
@@ -2526,7 +2524,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * [WebGpuRenderer.onDispatcher]. A batch ends once its steps' [estimatedNs] reach
      * [batchTargetNs], re-read as [tileCostNs] and [blockCostNs] accumulate measurements. Each
      * tile's [generate] job is collected and joined once per batch (not per tile) on `this` coroutine directly - no nested
-     * [coroutineScope], and that join is itself what lets a queued frame through, so no separate
+     * coroutine scope, and that join is itself what lets a queued frame through, so no separate
      * [yield] is needed. Without [FeatureName.TimestampQuery], each batch starts on an idle queue
      * and its first step is timed to the queue's completion ([measureSubmitted]), with a flat
      * [delay] between batches.
@@ -2541,7 +2539,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                 while (pages.isNotEmpty() && WebGpuRenderer.isAvailable) {
                     if (!timestampsSupported) {
                         try {
-                            awaitPumped { WebGpuRenderer.queue.onSubmittedWorkDone() }
+                            ErrorScopes.pumpingEvents { WebGpuRenderer.queue.onSubmittedWorkDone() }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -3372,7 +3370,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     ) {
         val result = timing.result
         val timestamps = try {
-            awaitPumped { result.mapAndAwait(MapMode.Read, 0, bytes.toLong()) }
+            ErrorScopes.pumpingEvents { result.mapAndAwait(MapMode.Read, 0, bytes.toLong()) }
             if (!WebGpuRenderer.isAvailable) return
             val mapped = result.getConstMappedRange(0, bytes.toLong())
             mapped.order(ByteOrder.nativeOrder())
@@ -3423,7 +3421,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      */
     private suspend fun measureSubmitted(submitted: Long, tileSize: Int, blocks: Int, blockSize: Int) {
         try {
-            awaitPumped { WebGpuRenderer.queue.onSubmittedWorkDone() }
+            ErrorScopes.pumpingEvents { WebGpuRenderer.queue.onSubmittedWorkDone() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -3431,20 +3429,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             return
         }
         recordSpan((System.nanoTime() - submitted).toDouble(), tileSize, blocks, blockSize)
-    }
-
-    private suspend fun awaitPumped(block: suspend () -> Unit) = coroutineScope {
-        val pump = launch {
-            while (isActive) {
-                WebGpuRenderer.instance.processEvents()
-                delay(1.milliseconds)
-            }
-        }
-        try {
-            block()
-        } finally {
-            pump.cancel()
-        }
     }
 
     private fun clearedColorPass(

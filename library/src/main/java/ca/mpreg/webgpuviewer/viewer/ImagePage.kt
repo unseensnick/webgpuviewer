@@ -919,6 +919,7 @@ open class ImagePage {
                         // referencing it retire, so a frame already in flight is unaffected.
                         WebGpuRenderer.onDispatcher {
                             imagesToClean.forEach { image ->
+                                if (!WebGpuRenderer.isAvailable) return@onDispatcher
                                 image.cleanup()
                                 yield()
                             }
