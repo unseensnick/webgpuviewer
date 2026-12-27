@@ -7,6 +7,7 @@ import ca.mpreg.webgpuviewer.renderer.Hdr
 import ca.mpreg.webgpuviewer.renderer.Image
 import ca.mpreg.webgpuviewer.renderer.ImageFilterChain
 import ca.mpreg.webgpuviewer.renderer.ImageFilterWgsl
+import ca.mpreg.webgpuviewer.renderer.SurfaceRetirement
 import ca.mpreg.webgpuviewer.renderer.TileRenderer
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.renderer.presentFrame
@@ -265,6 +266,45 @@ class ViewerLifetimeTest {
     private fun claimCount(): Int {
         val claims = Hdr::class.java.getDeclaredField("liveHdrClaims").apply { isAccessible = true }
         return (claims.get(Hdr) as List<*>).size
+    }
+
+    @Test
+    fun replacingTheSameWindowNeedsACompletedSerialAfterClose() = runBlocking {
+        val texture = SurfaceTexture(0)
+        val owner = Surface(texture)
+        val otherTexture = SurfaceTexture(0)
+        val other = Surface(otherTexture)
+        val gate = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+        val retirement = SurfaceRetirement(
+            submit = { events += "submit" },
+            complete = { gate.await(); events += "complete" },
+        )
+        try {
+            retirement.drain(owner)
+            retirement.closed(owner)
+            retirement.drain(other)
+            assertEquals(emptyList<String>(), events)
+
+            val cancelled = launch(start = CoroutineStart.UNDISPATCHED) { retirement.drain(owner) }
+            assertEquals(listOf("submit"), events)
+            cancelled.cancel()
+            cancelled.join()
+            check(retirement.pending(owner))
+
+            val replacement = launch(start = CoroutineStart.UNDISPATCHED) { retirement.drain(owner) }
+            check(retirement.pending(owner))
+            gate.complete(Unit)
+            replacement.join()
+            check(!retirement.pending(owner))
+            retirement.drain(owner)
+            assertEquals(listOf("submit", "submit", "complete"), events)
+        } finally {
+            owner.release()
+            texture.release()
+            other.release()
+            otherTexture.release()
+        }
     }
 
     @Test

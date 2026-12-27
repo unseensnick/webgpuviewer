@@ -41,6 +41,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
@@ -48,6 +49,30 @@ enum class FrameResult {
     Drawn,
     Retry,
     Unavailable,
+}
+
+/** A closed swapchain can still own its Android window until the next queue serial completes. */
+internal class SurfaceRetirement(
+    private val submit: () -> Unit,
+    private val complete: suspend () -> Unit,
+) {
+    private var ticket: WeakReference<Surface>? = null
+
+    fun closed(owner: Surface) {
+        ticket = WeakReference(owner)
+    }
+
+    fun pending(owner: Surface) = ticket?.get() === owner
+
+    suspend fun drain(owner: Surface) {
+        val old = ticket ?: return
+        if (old.get() !== owner) return
+        currentCoroutineContext().ensureActive()
+        submit()
+        complete()
+        currentCoroutineContext().ensureActive()
+        if (ticket === old) ticket = null
+    }
 }
 
 class WebGpuRenderer {
@@ -307,6 +332,16 @@ class WebGpuRenderer {
     /** The window reference [windowFromSurface] took for [surface], released in [cleanup]; see [NativeWindow]. */
     private var window = 0L
 
+    // Dawn schedules Vulkan surface deletion at the next serial. Waiting only on work
+    // submitted before close can leave the old VkSurface attached to this native window.
+    private val retirement = SurfaceRetirement(
+        submit = { queue.submit() },
+        complete = {
+            ErrorScopes.pumpingEvents { queue.onSubmittedWorkDone() }
+            if (isAvailable) instance.processEvents()
+        },
+    )
+
     /**
      * The format the swapchain is currently configured as, so [render] can notice when
      * [Hdr.frameFormat] has moved and rebuild it.
@@ -383,7 +418,7 @@ class WebGpuRenderer {
     /** On the render thread, at first attachment or under the frame lock on a retry. */
     private fun createSurface() {
         val pending = pendingSurface ?: return
-        if (!isAvailable || surface != null || !pending.isValid) return
+        if (!isAvailable || surface != null || retirement.pending(pending) || !pending.isValid) return
         var created: GPUSurface? = null
         try {
             window = windowFromSurface(pending)
@@ -412,7 +447,7 @@ class WebGpuRenderer {
             this@WebGpuRenderer.surface = created
         } catch (e: Throwable) {
             try {
-                if (!deviceLost) created?.close()
+                closeSurface(created)
             } finally {
                 releaseWindow()
             }
@@ -426,8 +461,22 @@ class WebGpuRenderer {
         if (!isAvailable) return FrameResult.Unavailable
         val startTime = if (profilingEnabled) System.nanoTime() else 0L
 
+        // Never hold the frame lock while waiting. Cleanup must be able to retire the owner.
+        val owner = pendingSurface
+        if (surface == null && owner != null && retirement.pending(owner)) {
+            if (!owner.isValid) return FrameResult.Unavailable
+            try {
+                retirement.drain(owner)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("WebGpuRenderer", "Surface retirement failed", e)
+                return if (isAvailable) FrameResult.Retry else FrameResult.Unavailable
+            }
+        }
+
         mutex.withLock {
-            if (!isAvailable) return FrameResult.Unavailable
+            if (!isAvailable || owner !== pendingSurface) return FrameResult.Unavailable
             currentCoroutineContext().ensureActive()
             // A stale surface from before a resize shrunk below this would otherwise still reach
             // getCurrentTexture - [createSurface]/[reconfigure] refuse to configure one this small.
@@ -559,11 +608,17 @@ class WebGpuRenderer {
         return if (hasLiveSurface) FrameResult.Retry else FrameResult.Unavailable
     }
 
+    private fun closeSurface(old: GPUSurface?) {
+        if (old == null || deviceLost) return
+        old.close()
+        pendingSurface?.let { retirement.closed(it) }
+    }
+
     private fun releaseSurface() {
         val old = surface
         surface = null
         try {
-            if (!deviceLost) old?.close()
+            closeSurface(old)
         } finally {
             releaseWindow()
             resizePending = false
@@ -579,11 +634,14 @@ class WebGpuRenderer {
             mutex.withLock {
                 // Once the device is lost there is nothing to free, and calling into its objects
                 // crashed in native code.
-                pendingSurface = null
                 try {
                     if (!deviceLost) filters.cleanup()
                 } finally {
-                    releaseSurface()
+                    try {
+                        releaseSurface()
+                    } finally {
+                        pendingSurface = null
+                    }
                 }
             }
         }
