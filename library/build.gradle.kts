@@ -9,7 +9,9 @@ plugins {
 // scripts/version.sh is the only version source: releasing is tagging. The artifact drops the tag's
 // leading v, so tag v58.1.0 releases webgpuviewer 58.1.0.
 val versionName: String = providers.exec {
-    commandLine("bash", rootProject.file("scripts/version.sh").path)
+    workingDir(rootProject.projectDir)
+    // Git for Windows supplies a Bash that understands its worktree paths and line endings.
+    commandLine("git", "-c", "alias.fork-version=!bash scripts/version.sh", "fork-version")
     isIgnoreExitValue = true
 }.standardOutput.asText.map { it.trim() }.getOrElse("").ifEmpty { "unknown" }
 val artifactVersion: String = versionName.removePrefix("v")
