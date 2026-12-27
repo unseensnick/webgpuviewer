@@ -452,7 +452,13 @@ class ViewerLifetimeTest {
     // completion and reacquisition, including when the first retry is cancelled.
     private object Trace {
         val events = mutableListOf<String>()
-        var complete: (() -> Unit)? = null
+        var complete: ((Exception?) -> Unit)? = null
+
+        fun finish(error: Exception? = null) {
+            val callback = checkNotNull(complete)
+            complete = null
+            callback(error)
+        }
 
         fun <T> handle(type: Class<T>): T = type.getDeclaredConstructor(java.lang.Long.TYPE)
             .apply { isAccessible = true }.newInstance(1L)
@@ -480,7 +486,11 @@ class ViewerLifetimeTest {
 
         @Implementation
         fun onSubmittedWorkDone(executor: Executor, callback: GPURequestCallback<Unit>) {
-            Trace.complete = { executor.execute { callback.onResult(Unit) } }
+            Trace.complete = { error ->
+                executor.execute {
+                    if (error == null) callback.onResult(Unit) else callback.onError(error)
+                }
+            }
         }
     }
 
@@ -494,18 +504,15 @@ class ViewerLifetimeTest {
     class FakeWindow {
         @Implementation
         fun windowFromSurface(surface: Surface): Long {
-            check(surface.isValid)
             Trace.events += "acquire"
+            check(surface.isValid)
             error("Stop at the native window boundary")
         }
     }
 
-    @Test(timeout = 10_000)
-    @Config(
-        instrumentedPackages = ["androidx.webgpu"],
-        shadows = [FakeSurface::class, FakeDevice::class, FakeQueue::class, FakeInstance::class, FakeWindow::class],
-    )
-    fun rendererRetiresTheLostWindowBeforeReacquiringIt() = withDevice {
+    private fun withLostSurface(
+        test: suspend CoroutineScope.(WebGpuRenderer, Surface) -> Unit
+    ) = withDevice {
         val renderer = WebGpuRenderer()
         val texture = SurfaceTexture(0)
         val owner = Surface(texture)
@@ -518,24 +525,95 @@ class ViewerLifetimeTest {
             }
             assertEquals(FrameResult.Retry, renderer.surfaceLost())
             renderer.resize(800, 1200)
-            val first = launch(start = CoroutineStart.UNDISPATCHED) {
-                renderer.render { _, _ -> error("Unexpected frame") }
-            }
-            assertEquals(listOf("close", "submit"), Trace.events)
-            first.cancel()
-            first.join()
-            val second = async(start = CoroutineStart.UNDISPATCHED) {
-                renderer.render { _, _ -> error("Unexpected frame") }
-            }
-            assertEquals(listOf("close", "submit", "submit"), Trace.events)
-            checkNotNull(Trace.complete).invoke()
-            assertEquals(FrameResult.Retry, second.await())
-            assertEquals(listOf("close", "submit", "submit", "acquire"), Trace.events)
+            test(renderer, owner)
         } finally {
             Trace.complete = null
             owner.release()
             texture.release()
         }
+    }
+
+    private fun CoroutineScope.beginRetry(renderer: WebGpuRenderer) = async(start = CoroutineStart.UNDISPATCHED) {
+        renderer.render { _, _ -> error("Unexpected frame") }
+    }
+
+    @Test(timeout = 10_000)
+    @Config(
+        instrumentedPackages = ["androidx.webgpu"],
+        shadows = [FakeSurface::class, FakeDevice::class, FakeQueue::class, FakeInstance::class, FakeWindow::class],
+    )
+    fun rendererRetiresTheLostWindowBeforeReacquiringIt() = withLostSurface { renderer, _ ->
+        val first = beginRetry(renderer)
+        assertEquals(listOf("close", "submit"), Trace.events)
+        first.cancel()
+        first.join()
+        val second = beginRetry(renderer)
+        assertEquals(listOf("close", "submit", "submit"), Trace.events)
+        Trace.finish()
+        assertEquals(FrameResult.Retry, second.await())
+        assertEquals(listOf("close", "submit", "submit", "acquire"), Trace.events)
+    }
+
+    @Test(timeout = 10_000)
+    @Config(
+        instrumentedPackages = ["androidx.webgpu"],
+        shadows = [FakeSurface::class, FakeDevice::class, FakeQueue::class, FakeInstance::class, FakeWindow::class],
+    )
+    fun rendererRejectsAnOwnerInvalidatedDuringRetirement() = withLostSurface { renderer, owner ->
+        val pending = beginRetry(renderer)
+        owner.release()
+        Trace.finish()
+        assertEquals(FrameResult.Unavailable, pending.await())
+        assertEquals(listOf("close", "submit"), Trace.events)
+        assertEquals(null, renderer.surfaceFailure)
+    }
+
+    @Test(timeout = 10_000)
+    @Config(
+        instrumentedPackages = ["androidx.webgpu"],
+        shadows = [FakeSurface::class, FakeDevice::class, FakeQueue::class, FakeInstance::class, FakeWindow::class],
+    )
+    fun rendererCannotReuseAnotherOwnersFrameAfterRetirement() = withLostSurface { renderer, _ ->
+        val pending = beginRetry(renderer)
+        val texture = SurfaceTexture(0)
+        val replacement = Surface(texture)
+        try {
+            // Let cleanup take the frame lock during the wait. Give the replacement
+            // real dimensions without making init itself attempt a native acquisition.
+            renderer.cleanup()
+            renderer.init(this, replacement, 0, 0)
+            renderer.resize(800, 1200)
+            Trace.finish()
+            assertEquals(FrameResult.Unavailable, pending.await())
+            assertEquals(listOf("close", "submit"), Trace.events)
+            assertEquals(null, renderer.surfaceFailure)
+            // Only a new frame may touch this window. No old queue wait is owed.
+            assertEquals(FrameResult.Retry, beginRetry(renderer).await())
+            assertEquals(listOf("close", "submit", "acquire"), Trace.events)
+        } finally {
+            replacement.release()
+            texture.release()
+        }
+    }
+
+    @Test(timeout = 10_000)
+    @Config(
+        instrumentedPackages = ["androidx.webgpu"],
+        shadows = [FakeSurface::class, FakeDevice::class, FakeQueue::class, FakeInstance::class, FakeWindow::class],
+    )
+    fun rendererKeepsTheSameWindowBlockedAfterQueueFailure() = withLostSurface { renderer, owner ->
+        val pending = beginRetry(renderer)
+        // A new attachment can attempt synchronous creation, bypassing render's wait.
+        renderer.init(this, owner, 800, 1200)
+        assertEquals(listOf("close", "submit"), Trace.events)
+        Trace.finish(IllegalStateException("queue completion failed"))
+        assertEquals(FrameResult.Retry, pending.await())
+        assertEquals(null, renderer.surfaceFailure)
+        val next = beginRetry(renderer)
+        assertEquals(listOf("close", "submit", "submit"), Trace.events)
+        Trace.finish()
+        assertEquals(FrameResult.Retry, next.await())
+        assertEquals(listOf("close", "submit", "submit", "acquire"), Trace.events)
     }
 
     @Test
