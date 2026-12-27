@@ -502,13 +502,13 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     @Volatile
     var batchTargetNs = 0.5e9 / 60
 
+    private val availableSide get() = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
+
     /**
      * The size grids are cut at from now on, chosen by [reconsiderTileSize] from measured cost.
      * A grid adopts it on its next draw, through the same wipe a scale change goes through, so
      * this never disturbs one mid-gesture.
      */
-    private val availableSide get() = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
-
     var preferredTileSize = MIN_TILE_SIZE
         get() = fittingSize(availableSide, viewportWidth, viewportHeight, field)
         set(value) {
@@ -1383,8 +1383,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         var clipR = 0f
         var clipB = 0f
 
-        /** True once the scale has held for two consecutive frames; gates generation. */
+        /** A held frame can settle with live pixels behind the tiles when no more fit. */
         var atCapacity = false
+
+        /** True once the scale has held for two consecutive frames; gates generation. */
         var stable = false
 
         /** Wanted range the stale sweep last ran against - see [drawCore]'s sweep. */
@@ -1879,6 +1881,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             st.scale = a.pageScale
             st.tileSize = preferredTileSize
             st.contentVersion = version
+            st.atCapacity = false
         }
         st.stable = true
 

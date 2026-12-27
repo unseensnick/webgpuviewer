@@ -15,14 +15,15 @@ changes are in [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer)
 
 - **Opening a tiled image no longer stalls for seconds on the Android emulator.**
   The tile atlas can now be cleared on the GPU before its first partial copy.
-- **Failed frames retry before the reader switches renderers.** A missing surface during layout
-  is reported separately from a lost device, a broken surface or exhausted retries.
+- **Recoverable rendering failures retry up to ten times.** The host can distinguish an
+  unfinished layout from a lost device, a broken surface or exhausted retries.
 - **Turning pages and leaving a viewer releases GPU resources more reliably.** Cancelled uploads,
   animations, pending timing measurements and failed submissions now release their resources.
   The previous display refresh mode is restored when the viewer leaves the screen.
-- **HDR thumbnails retain the last row and column on odd-sized pages.**
-- **Filters keep distinct shader parameters and workgroup sizes separate.** The tile cache also
-  budgets whole texture slabs at the actual pixel depth, including HDR.
+- **Zoomed-out HDR pages retain the last row and column on odd-sized images.**
+- **Filters keep distinct shader parameters and workgroup sizes separate.**
+- **The tile atlas stays within 64 MiB even in HDR.** Visible tiles take priority over prefetching,
+  and the viewer can display the underlying image when a whole spread does not fit.
 
 ## [60.1.0] - 2026-11-30
 
