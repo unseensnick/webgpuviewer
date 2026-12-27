@@ -2,6 +2,13 @@ package ca.mpreg.webgpuviewer.viewer
 
 import android.graphics.SurfaceTexture
 import android.view.Surface
+import androidx.webgpu.GPUCommandBuffer
+import androidx.webgpu.GPUDevice
+import androidx.webgpu.GPUInstance
+import androidx.webgpu.GPUQueue
+import androidx.webgpu.GPURequestCallback
+import androidx.webgpu.GPUSurface
+import androidx.webgpu.helper.Util
 import ca.mpreg.webgpuviewer.renderer.FrameResult
 import ca.mpreg.webgpuviewer.renderer.Hdr
 import ca.mpreg.webgpuviewer.renderer.Image
@@ -12,6 +19,7 @@ import ca.mpreg.webgpuviewer.renderer.TileRenderer
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.renderer.presentFrame
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -28,6 +36,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 
 @RunWith(RobolectricTestRunner::class)
 class ViewerLifetimeTest {
@@ -160,6 +171,19 @@ class ViewerLifetimeTest {
         assertEquals(128, tiles.preferredTileSize)
         // A queued 256px tile must still be billed at its own size.
         assertEquals(20_008_000.0, tiles.estimatedNs(256, 0), 0.01)
+    }
+
+    @Test
+    fun fastPagedTilesKeepRoomToPan() = hdrTiles { tiles ->
+        for ((w, h) in listOf(1856 to 2160, 2160 to 1856)) {
+            tiles.setViewport(w, h)
+            repeat(16) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+            assertEquals(128, tiles.preferredTileSize)
+        }
+        // A smaller viewport can afford both the larger grid and the margin.
+        tiles.setViewport(1080, 1920)
+        repeat(16) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+        assertEquals(256, tiles.preferredTileSize)
     }
 
     @Test
@@ -304,6 +328,96 @@ class ViewerLifetimeTest {
             texture.release()
             other.release()
             otherTexture.release()
+        }
+    }
+
+    // Replace only the native calls. The real renderer must connect loss, close, queue
+    // completion and reacquisition, including when the first retry is cancelled.
+    private object Trace {
+        val events = mutableListOf<String>()
+        var complete: (() -> Unit)? = null
+
+        fun <T> handle(type: Class<T>): T = type.getDeclaredConstructor(java.lang.Long.TYPE)
+            .apply { isAccessible = true }.newInstance(1L)
+    }
+
+    @Implements(GPUSurface::class, isInAndroidSdk = false)
+    class FakeSurface {
+        @Implementation
+        fun close() { Trace.events += "close" }
+    }
+
+    @Implements(GPUDevice::class, isInAndroidSdk = false)
+    class FakeDevice {
+        @Implementation
+        fun getQueue() = Trace.handle(GPUQueue::class.java)
+    }
+
+    @Implements(GPUQueue::class, isInAndroidSdk = false)
+    class FakeQueue {
+        @Implementation
+        fun submit(commands: Array<GPUCommandBuffer>) {
+            assertEquals(0, commands.size)
+            Trace.events += "submit"
+        }
+
+        @Implementation
+        fun onSubmittedWorkDone(executor: Executor, callback: GPURequestCallback<Unit>) {
+            Trace.complete = { executor.execute { callback.onResult(Unit) } }
+        }
+    }
+
+    @Implements(GPUInstance::class, isInAndroidSdk = false)
+    class FakeInstance {
+        @Implementation
+        fun processEvents() = Unit
+    }
+
+    @Implements(Util::class, isInAndroidSdk = false)
+    class FakeWindow {
+        @Implementation
+        fun windowFromSurface(surface: Surface): Long {
+            check(surface.isValid)
+            Trace.events += "acquire"
+            error("Stop at the native window boundary")
+        }
+    }
+
+    @Test(timeout = 10_000)
+    @Config(
+        instrumentedPackages = ["androidx.webgpu"],
+        shadows = [FakeSurface::class, FakeDevice::class, FakeQueue::class, FakeInstance::class, FakeWindow::class],
+    )
+    fun rendererRetiresTheLostWindowBeforeReacquiringIt() = withDevice {
+        val renderer = WebGpuRenderer()
+        val texture = SurfaceTexture(0)
+        val owner = Surface(texture)
+        Trace.events.clear()
+        try {
+            renderer.init(this, owner, 0, 0)
+            WebGpuRenderer::class.java.getDeclaredField("surface").apply {
+                isAccessible = true
+                set(renderer, Trace.handle(GPUSurface::class.java))
+            }
+            assertEquals(FrameResult.Retry, renderer.surfaceLost())
+            renderer.resize(800, 1200)
+            val first = launch(start = CoroutineStart.UNDISPATCHED) {
+                renderer.render { _, _ -> error("Unexpected frame") }
+            }
+            assertEquals(listOf("close", "submit"), Trace.events)
+            first.cancel()
+            first.join()
+            val second = async(start = CoroutineStart.UNDISPATCHED) {
+                renderer.render { _, _ -> error("Unexpected frame") }
+            }
+            assertEquals(listOf("close", "submit", "submit"), Trace.events)
+            checkNotNull(Trace.complete).invoke()
+            assertEquals(FrameResult.Retry, second.await())
+            assertEquals(listOf("close", "submit", "submit", "acquire"), Trace.events)
+        } finally {
+            Trace.complete = null
+            owner.release()
+            texture.release()
         }
     }
 

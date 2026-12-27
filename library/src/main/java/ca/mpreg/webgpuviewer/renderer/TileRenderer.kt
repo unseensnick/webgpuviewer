@@ -257,12 +257,11 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
 
         internal fun fittingSize(side: Int, width: Int, height: Int, pages: Int = 1): Int {
-            // Keep a row ready for the next scroll when possible. A larger tile that only
-            // covers today's viewport would have to start from the preview at every edge.
-            if (pages > 1) {
-                TILE_SIZES.lastOrNull { fits(side, width, height, it, 1, pages) }?.let { return it }
-            }
-            return TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) } ?: MIN_TILE_SIZE
+            // Both panning and scrolling expose edges. Prefer a grid with a prefetch
+            // margin, falling back to visible coverage when no grid can afford one.
+            return TILE_SIZES.lastOrNull { fits(side, width, height, it, 1, pages) }
+                ?: TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) }
+                ?: MIN_TILE_SIZE
         }
 
         private const val MIN_CACHE_BYTES = 16 * 1024 * 1024
