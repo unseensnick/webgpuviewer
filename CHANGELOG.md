@@ -11,6 +11,11 @@ changes are in [mpreg-ca/webgpuviewer](https://github.com/mpreg-ca/webgpuviewer)
   `//!REDUCE` and `//!ONCE` passes for measurements such as histograms. A tile filter can use
   the same levels across a spread, even when one page loads later.
 
+### Fixed
+
+- **Opening a tiled image no longer stalls for seconds on the Android emulator.**
+  The tile atlas can now be cleared on the GPU before its first partial copy.
+
 ## [60.1.0] - 2026-11-30
 
 Built on upstream 60. The fork's own changes are as in 58.1.6; upstream 59 and 60 bring:

@@ -1004,7 +1004,9 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val texture: GPUTexture = device.createTexture(
             GPUTextureDescriptor(
                 size = GPUExtent3D(side, side),
-                usage = TextureUsage.CopyDst or TextureUsage.TextureBinding,
+                // The first tile covers only a small part of the atlas. Let Dawn clear the
+                // untouched pixels on the GPU instead of staging a full zero-filled upload.
+                usage = TextureUsage.CopyDst or TextureUsage.TextureBinding or TextureUsage.RenderAttachment,
                 format = format
             )
         )
