@@ -458,9 +458,10 @@ open class ImagePage {
                 } catch (e: Exception) {
                     // Ends on the frame shown: the page's scope has no handler.
                     Log.w("ImagePage", "Animation stopped", e)
-                } finally {
-                    runRelease(release)
                 }
+            }.also { job ->
+                // A cancelled parent can prevent launch from entering the body at all.
+                job.invokeOnCompletion { runRelease(release) }
             }
         }
 

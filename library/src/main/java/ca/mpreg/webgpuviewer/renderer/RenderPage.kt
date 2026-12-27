@@ -278,37 +278,38 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 """
 
     private val maskedRectPipelines = FormatKeyed { format ->
-        val shaderModule = device.createShaderModule(
+        device.createShaderModule(
             GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(MASKED_RECT_SHADER))
-        )
-        device.createRenderPipeline(
-            GPURenderPipelineDescriptor(
-                vertex = GPUVertexState(module = shaderModule, entryPoint = "vs_main"),
-                fragment = GPUFragmentState(
-                    module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                        GPUColorTargetState(
-                            format = format, blend = GPUBlendState(
-                                color = GPUBlendComponent(
-                                    srcFactor = BlendFactor.SrcAlpha,
-                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                    operation = BlendOperation.Add
-                                ), alpha = GPUBlendComponent(
-                                    srcFactor = BlendFactor.One,
-                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                    operation = BlendOperation.Add
+        ).use { shaderModule ->
+            device.createRenderPipeline(
+                GPURenderPipelineDescriptor(
+                    vertex = GPUVertexState(module = shaderModule, entryPoint = "vs_main"),
+                    fragment = GPUFragmentState(
+                        module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                            GPUColorTargetState(
+                                format = format, blend = GPUBlendState(
+                                    color = GPUBlendComponent(
+                                        srcFactor = BlendFactor.SrcAlpha,
+                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                        operation = BlendOperation.Add
+                                    ), alpha = GPUBlendComponent(
+                                        srcFactor = BlendFactor.One,
+                                        dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                        operation = BlendOperation.Add
+                                    )
                                 )
                             )
                         )
+                    ),
+                    primitive = GPUPrimitiveState(topology = TriangleList),
+                    depthStencil = GPUDepthStencilState(
+                        format = TextureFormat.Stencil8,
+                        depthWriteEnabled = OptionalBool.False,
+                        depthCompare = CompareFunction.Always,
                     )
-                ),
-                primitive = GPUPrimitiveState(topology = TriangleList),
-                depthStencil = GPUDepthStencilState(
-                    format = TextureFormat.Stencil8,
-                    depthWriteEnabled = OptionalBool.False,
-                    depthCompare = CompareFunction.Always,
                 )
             )
-        )
+        }
     }
 
     private val maskedRectByteBuffer = ThreadLocal.withInitial {

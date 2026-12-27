@@ -33,22 +33,28 @@ class MainActivity : AppCompatActivity() {
         state.fetchPage = { index -> pages.getOrNull(current + index) }
         state.onPageChange = { direction -> current += direction }
 
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             for (name in ASSETS) {
-                val decoded = withContext(Dispatchers.IO) {
-                    ImageDecoder.new(assets.open(name)).decodeNext()
+                val image = assets.open(name).use { stream ->
+                    val decoded = ImageDecoder.new(stream).decodeNext()
+                    Image(
+                        decoded.image, decoded.width, decoded.height,
+                        hdr = decoded.isHdr, hdrHeadroom = decoded.hdrHeadroom,
+                    )
                 }
-                val image = Image(
-                    decoded.image, decoded.width, decoded.height,
-                    hdr = decoded.isHdr, hdrHeadroom = decoded.hdrHeadroom,
-                )
-                withContext(WebGpuRenderer.dispatcher) {
-                    pages += ImagePage.ImageSingle(image).apply {
-                        parent = state
-                        x = homeX
-                        y = homeY
-                        scale = homeScale
+                var attached = false
+                try {
+                    withContext(WebGpuRenderer.dispatcher) {
+                        pages += ImagePage.ImageSingle(image).apply {
+                            parent = state
+                            x = homeX
+                            y = homeY
+                            scale = homeScale
+                        }
+                        attached = true
                     }
+                } finally {
+                    if (!attached) image.cleanup()
                 }
                 state.invalidate()
             }

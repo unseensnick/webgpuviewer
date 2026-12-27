@@ -175,7 +175,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
             owned.add { input.destroyAndRelease() }
             val view = input.createView().also { view -> owned.add { view.close() } }
             val textures = Textures(plan, view, values, owned)
-            val encoder = device.createCommandEncoder()
+            val encoder = device.createCommandEncoder().also { owned.add { it.close() } }
             val side = TEST_SIDE.toFloat()
             val placement = FilterPlacement(0f, 0f, side, side, pageScale, 1f, side * pageScale, 0)
             val stored = if (network.prepasses.isEmpty()) {
@@ -188,7 +188,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
                 }
             }
             dispatch(encoder, textures, placement, null, stored)
-            device.queue.submitAndRelease(encoder)
+            encoder.submit()
         } catch (e: IllegalArgumentException) {
             error = e.message
         } finally {
@@ -196,7 +196,7 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
             // these scopes. Innermost first.
             val pops = List(filters.size) { ErrorScopes.popMessage(device) }
             try {
-                device.queue.onSubmittedWorkDone()
+                WebGpuRenderer.queue.onSubmittedWorkDone()
                 for (pop in pops) {
                     val message = pop.await()
                     if (error == null) error = message
@@ -391,15 +391,15 @@ class ImageFilterWgsl(source: String, private val label: String = "Wgsl") : Imag
         var made: Map<String, GPUBuffer>? = null
         try {
             val buffers = newResults()
-            val encoder = device.createCommandEncoder()
             try {
-                runPrepasses(encoder, images.flatMap { baseTiles(it).orEmpty() }, buffers, values)
+                device.createCommandEncoder().use { encoder ->
+                    runPrepasses(encoder, images.flatMap { baseTiles(it).orEmpty() }, buffers, values)
+                    encoder.submit()
+                }
             } catch (e: Throwable) {
-                encoder.close()
                 buffers.values.forEach { it.destroyAndRelease() }
                 throw e
             }
-            device.queue.submitAndRelease(encoder)
             made = buffers
         } finally {
             repeat(filters.size) {

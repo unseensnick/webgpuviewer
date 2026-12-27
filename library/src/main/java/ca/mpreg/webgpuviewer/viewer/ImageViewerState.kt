@@ -405,6 +405,8 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     @Synchronized
     fun init(scope: CoroutineScope, surface: Surface, width: Int, height: Int) {
         this.renderer.init(scope, surface, width, height)
+        retries = 0
+        reportedUnavailable = null
         reshow = true
         this.scope = scope
         Hdr.requestFrame = invalidateCallback
@@ -434,7 +436,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     private val dirty = AtomicBoolean(true)
 
     @Volatile
-    private var reportedUnavailable = false
+    private var reportedUnavailable: String? = null
 
     @Volatile
     private var retries = 0
@@ -509,38 +511,39 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             drawing = launch(dispatcher) {
                 try {
                     if (holdUntilFinal && held(snapshot)) return@launch
-                    when (renderer.render { encoder, texture ->
+                    handleFrameResult(renderer.render { encoder, texture ->
                         renderSnapshot(encoder, texture, snapshot)
-                    }) {
-                        FrameResult.Drawn -> {
-                            reportedUnavailable = false
-                            retries = 0
-                        }
-
-                        // Past the cap, park until something else invalidates.
-                        FrameResult.Retry -> {
-                            shown = null
-                            if (++retries <= MAX_RETRIES) invalidate()
-                        }
-
-                        // No invalidate: leaving [dirty] clear parks the loop on [renderWake]
-                        // rather than spinning the frame clock, and a later resize still wakes it.
-                        FrameResult.Unavailable -> {
-                            shown = null
-                            if (!reportedUnavailable) {
-                                reportedUnavailable = true
-                                val reason =
-                                    WebGpuRenderer.unavailableReason ?: "no render surface"
-                                Log.e("ImageViewerState", "Nothing can be drawn: $reason")
-                                onRenderUnavailable?.runCatching { invoke(reason) }
-                            }
-                        }
-                    }
+                    })
                 } finally {
                     tiles.endFrame()
                     drawingFrame = false
                 }
             }
+        }
+    }
+
+    internal fun handleFrameResult(result: FrameResult) {
+        if (result == FrameResult.Drawn) {
+            reportedUnavailable = null
+            retries = 0
+            return
+        }
+
+        shown = null
+        if (result == FrameResult.Retry && ++retries <= MAX_RETRIES) {
+            invalidate()
+            return
+        }
+
+        // Leave the loop parked until the host recovers or a resize invalidates again.
+        val reason = WebGpuRenderer.unavailableReason ?: when (result) {
+            FrameResult.Retry -> "render retries exhausted"
+            else -> renderer.surfaceFailure ?: "no render surface"
+        }
+        if (reportedUnavailable != reason) {
+            reportedUnavailable = reason
+            Log.e("ImageViewerState", "Nothing can be drawn: $reason")
+            onRenderUnavailable?.runCatching { invoke(reason) }
         }
     }
 

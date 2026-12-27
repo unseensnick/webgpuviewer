@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
@@ -79,18 +80,19 @@ fun Float.closeTo(x: Float, eps: Float = 0.0001f): Boolean = abs(this - x) < eps
 
 @Composable
 fun RequestMaxRefreshRate() {
-    val activity = LocalContext.current as? Activity
-    activity?.window?.let { window ->
-        val layoutParams = window.attributes
-
+    val activity = LocalContext.current.findActivity() ?: return
+    DisposableEffect(activity) {
+        val window = activity.window
+        val previous = window.attributes.preferredDisplayModeId
         val display = activity.windowManager.defaultDisplay
-        val supportedModes = display.supportedModes
-
-        val maxMode = supportedModes.maxByOrNull { it.refreshRate }
-
-        if (maxMode != null) {
-            layoutParams.preferredDisplayModeId = maxMode.modeId
-            window.attributes = layoutParams
+        val mode = display.supportedModes.maxByOrNull { it.refreshRate }?.modeId
+        if (mode != null && mode != previous) {
+            window.attributes = window.attributes.apply { preferredDisplayModeId = mode }
+        }
+        onDispose {
+            if (mode != null && mode != previous && window.attributes.preferredDisplayModeId == mode) {
+                window.attributes = window.attributes.apply { preferredDisplayModeId = previous }
+            }
         }
     }
 }

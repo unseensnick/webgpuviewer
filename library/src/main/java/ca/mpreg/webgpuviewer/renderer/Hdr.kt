@@ -318,7 +318,7 @@ object Hdr {
     private fun reclaimIfMissing(image: Image, headroomStops: Float) {
         val added = synchronized(hdrLock) {
             pruneLocked()
-            if (liveHdrClaims.any { it.image === image }) false
+            if (image.hdrReleased || liveHdrClaims.any { it.image === image }) false
             else {
                 liveHdrClaims.add(Claim(image, headroomStops))
                 true

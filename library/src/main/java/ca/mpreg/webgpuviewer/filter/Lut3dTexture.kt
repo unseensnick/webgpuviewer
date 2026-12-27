@@ -1,10 +1,7 @@
 package ca.mpreg.webgpuviewer.filter
 
-import androidx.webgpu.AddressMode
-import androidx.webgpu.FilterMode
 import androidx.webgpu.GPUExtent3D
 import androidx.webgpu.GPUSampler
-import androidx.webgpu.GPUSamplerDescriptor
 import androidx.webgpu.GPUTexelCopyBufferLayout
 import androidx.webgpu.GPUTexelCopyTextureInfo
 import androidx.webgpu.GPUTexture
@@ -53,18 +50,7 @@ internal class Lut3dTexture {
 
     private var lutSize = 0
 
-    // Trilinear between entries, clamped so the outermost half-texel doesn't wrap around.
-    val sampler: GPUSampler by lazy {
-        device.createSampler(
-            GPUSamplerDescriptor(
-                magFilter = FilterMode.Linear,
-                minFilter = FilterMode.Linear,
-                addressModeU = AddressMode.ClampToEdge,
-                addressModeV = AddressMode.ClampToEdge,
-                addressModeW = AddressMode.ClampToEdge,
-            )
-        )
-    }
+    val sampler: GPUSampler get() = WebGpuRenderer.linearSampler
 
     // True when [view] was replaced: rebuild bind groups holding the old one.
     fun prepare(): Boolean {
@@ -125,7 +111,7 @@ internal class Lut3dTexture {
         }
         bytes.flip()
 
-        device.queue.writeTexture(
+        WebGpuRenderer.queue.writeTexture(
             GPUTexelCopyTextureInfo(texture!!),
             bytes,
             GPUExtent3D(lut.size, lut.size, lut.size),

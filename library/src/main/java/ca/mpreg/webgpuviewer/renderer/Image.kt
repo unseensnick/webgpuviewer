@@ -11,6 +11,7 @@ import ca.mpreg.webgpuviewer.Trim
 import ca.mpreg.webgpuviewer.renderer.Image.Companion.TILESIZE
 import ca.mpreg.webgpuviewer.renderer.Image.Companion.invoke
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -468,6 +469,7 @@ class Image private constructor(
 
         // Off the mutex: unreachable until added.
         val extra = mutableListOf<Mipmap>()
+        var attached = false
         try {
             WebGpuRenderer.onDispatcher { _ ->
                 for (level in levels) extra.add(level.upload(base.format))
@@ -475,10 +477,14 @@ class Image private constructor(
             WebGpuRenderer.withContext { _ ->
                 check(mipmaps.size == 1 && mipmaps[0] === base) { "Image was cleaned up" }
                 mipmaps.addAll(extra)
+                attached = true
             }
         } catch (e: Throwable) {
-            if (extra.isNotEmpty() && mipmaps.none { it in extra }) {
-                WebGpuRenderer.onDispatcher { _ -> extra.forEach { it.cleanup() } }
+            // Cancellation on the dispatch back can also arrive after the handoff.
+            if (!attached && extra.isNotEmpty()) {
+                withContext(NonCancellable + WebGpuRenderer.dispatcher) {
+                    if (WebGpuRenderer.isAvailable) extra.forEach { it.cleanup() }
+                }
             }
             throw e
         }
@@ -561,15 +567,16 @@ class Image private constructor(
 
     /** Guards the [Hdr] count against a second [cleanup] on the same image. */
     @Volatile
-    private var released = false
+    internal var hdrReleased = false
+        private set
 
     /**
      * Idempotent, and separate from [cleanup] because that runs on the render dispatcher, which
      * a torn-down renderer never services - stranding the claim.
      */
     internal fun releaseHdr() {
-        if (isHdr && !released) {
-            released = true
+        if (isHdr && !hdrReleased) {
+            hdrReleased = true
             Hdr.releaseHdrImage(this)
         }
     }

@@ -1,11 +1,7 @@
 package ca.mpreg.webgpuviewer.filter
 
-import androidx.webgpu.AddressMode
-import androidx.webgpu.FilterMode
 import androidx.webgpu.GPUBindGroupEntry
 import androidx.webgpu.GPUExtent3D
-import androidx.webgpu.GPUSampler
-import androidx.webgpu.GPUSamplerDescriptor
 import androidx.webgpu.GPUTexelCopyBufferLayout
 import androidx.webgpu.GPUTexelCopyTextureInfo
 import androidx.webgpu.GPUTexture
@@ -16,6 +12,7 @@ import androidx.webgpu.TextureDimension
 import androidx.webgpu.TextureFormat
 import androidx.webgpu.TextureUsage
 import androidx.webgpu.TextureViewDimension
+import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.renderer.destroyAndRelease
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -75,19 +72,6 @@ class FilterLut3d(lut: Lut3d? = null) : FilterFullscreen() {
     private var view: GPUTextureView? = null
     private var lutSize = 0
 
-    // Trilinear between entries, clamped so the outermost half-texel doesn't wrap around.
-    private val lutSampler: GPUSampler by lazy {
-        device.createSampler(
-            GPUSamplerDescriptor(
-                magFilter = FilterMode.Linear,
-                minFilter = FilterMode.Linear,
-                addressModeU = AddressMode.ClampToEdge,
-                addressModeV = AddressMode.ClampToEdge,
-                addressModeW = AddressMode.ClampToEdge,
-            )
-        )
-    }
-
     init {
         // Through the setter, so a LUT passed to the constructor uploads like any other.
         this.lut = lut
@@ -103,7 +87,7 @@ class FilterLut3d(lut: Lut3d? = null) : FilterFullscreen() {
     override fun entries(src: GPUTextureView): Array<GPUBindGroupEntry> = arrayOf(
         GPUBindGroupEntry(1, textureView = src),
         GPUBindGroupEntry(2, textureView = view!!),
-        GPUBindGroupEntry(3, sampler = lutSampler),
+        GPUBindGroupEntry(3, sampler = WebGpuRenderer.linearSampler),
     )
 
     override fun cleanup() {
@@ -150,7 +134,7 @@ class FilterLut3d(lut: Lut3d? = null) : FilterFullscreen() {
         }
         bytes.flip()
 
-        device.queue.writeTexture(
+        WebGpuRenderer.queue.writeTexture(
             GPUTexelCopyTextureInfo(texture!!),
             bytes,
             GPUExtent3D(lut.size, lut.size, lut.size),

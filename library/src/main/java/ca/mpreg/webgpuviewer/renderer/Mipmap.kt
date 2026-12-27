@@ -457,7 +457,7 @@ class Mipmap(
                 GPUTexelCopyBufferLayout(offset = 0, bytesPerRow = spanBytes, rowsPerImage = rows)
         }
 
-        device.queue.writeTexture(
+        WebGpuRenderer.queue.writeTexture(
             dataLayout = layout,
             data = data,
             destination = GPUTexelCopyTextureInfo(

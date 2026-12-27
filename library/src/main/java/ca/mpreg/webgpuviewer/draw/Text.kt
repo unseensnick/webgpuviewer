@@ -161,7 +161,7 @@ class Font private constructor(
 
         val tile = renderGlyphTile(raster, distanceRange)
         blitTile(r.pixels, atlasWidth, tile, raster.width, raster.height, originX, originY)
-        device.queue.writeTexture(
+        WebGpuRenderer.queue.writeTexture(
             dataLayout = GPUTexelCopyBufferLayout(
                 offset = 0L, bytesPerRow = raster.width * 4, rowsPerImage = raster.height
             ),
@@ -212,7 +212,7 @@ class Font private constructor(
                 usage = TextureUsage.TextureBinding or TextureUsage.CopyDst,
             )
         )
-        device.queue.writeTexture(
+        WebGpuRenderer.queue.writeTexture(
             dataLayout = GPUTexelCopyBufferLayout(
                 offset = 0L,
                 bytesPerRow = newWidth * 4,
@@ -315,7 +315,7 @@ class Font private constructor(
                     usage = TextureUsage.TextureBinding or TextureUsage.CopyDst,
                 )
             )
-            device.queue.writeTexture(
+            WebGpuRenderer.queue.writeTexture(
                 dataLayout = GPUTexelCopyBufferLayout(
                     offset = 0L,
                     bytesPerRow = width * 4,
@@ -427,7 +427,7 @@ class Font private constructor(
                     usage = TextureUsage.TextureBinding or TextureUsage.CopyDst,
                 )
             )
-            device.queue.writeTexture(
+            WebGpuRenderer.queue.writeTexture(
                 dataLayout = GPUTexelCopyBufferLayout(
                     offset = 0L,
                     bytesPerRow = atlas.width * 4,
@@ -693,47 +693,48 @@ private fun chamferDistance(
 }
 
 private val pipelines = FormatKeyed { format ->
-    val shaderModule = device.createShaderModule(
+    device.createShaderModule(
         GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(TEXT_SHADER))
-    )
-    device.createRenderPipeline(
-        GPURenderPipelineDescriptor(
-            vertex = GPUVertexState(
-                module = shaderModule, entryPoint = "vs_main", buffers = arrayOf(
-                    GPUVertexBufferLayout(
-                        arrayStride = 32L,
-                        stepMode = VertexStepMode.Instance,
-                        attributes = arrayOf(
-                            GPUVertexAttribute(
-                                format = VertexFormat.Float32x4, offset = 0L, shaderLocation = 0
-                            ),
-                            GPUVertexAttribute(
-                                format = VertexFormat.Float32x4, offset = 16L, shaderLocation = 1
-                            ),
-                        )
-                    )
-                )
-            ),
-            fragment = GPUFragmentState(
-                module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
-                    GPUColorTargetState(
-                        format = format, blend = GPUBlendState(
-                            color = GPUBlendComponent(
-                                srcFactor = BlendFactor.SrcAlpha,
-                                dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                operation = BlendOperation.Add
-                            ), alpha = GPUBlendComponent(
-                                srcFactor = BlendFactor.One,
-                                dstFactor = BlendFactor.OneMinusSrcAlpha,
-                                operation = BlendOperation.Add
+    ).use { shaderModule ->
+        device.createRenderPipeline(
+            GPURenderPipelineDescriptor(
+                vertex = GPUVertexState(
+                    module = shaderModule, entryPoint = "vs_main", buffers = arrayOf(
+                        GPUVertexBufferLayout(
+                            arrayStride = 32L,
+                            stepMode = VertexStepMode.Instance,
+                            attributes = arrayOf(
+                                GPUVertexAttribute(
+                                    format = VertexFormat.Float32x4, offset = 0L, shaderLocation = 0
+                                ),
+                                GPUVertexAttribute(
+                                    format = VertexFormat.Float32x4, offset = 16L, shaderLocation = 1
+                                ),
                             )
                         )
                     )
-                )
-            ),
-            primitive = GPUPrimitiveState(topology = PrimitiveTopology.TriangleList)
+                ),
+                fragment = GPUFragmentState(
+                    module = shaderModule, entryPoint = "fs_main", targets = arrayOf(
+                        GPUColorTargetState(
+                            format = format, blend = GPUBlendState(
+                                color = GPUBlendComponent(
+                                    srcFactor = BlendFactor.SrcAlpha,
+                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                    operation = BlendOperation.Add
+                                ), alpha = GPUBlendComponent(
+                                    srcFactor = BlendFactor.One,
+                                    dstFactor = BlendFactor.OneMinusSrcAlpha,
+                                    operation = BlendOperation.Add
+                                )
+                            )
+                        )
+                    )
+                ),
+                primitive = GPUPrimitiveState(topology = PrimitiveTopology.TriangleList)
+            )
         )
-    )
+    }
 }
 
 // Linear filtering is safe (and standard) for an msdf atlas: bilinearly interpolating the
@@ -1110,7 +1111,7 @@ private fun drawGlyphBatch(
             usage = BufferUsage.Vertex or BufferUsage.CopyDst
         )
     )
-    device.queue.writeBuffer(vertexBuffer, 0, vertexBytes.slice())
+    WebGpuRenderer.queue.writeBuffer(vertexBuffer, 0, vertexBytes.slice())
 
     val r = ((color shr 16) and 0xFF) / 255f
     val g = ((color shr 8) and 0xFF) / 255f

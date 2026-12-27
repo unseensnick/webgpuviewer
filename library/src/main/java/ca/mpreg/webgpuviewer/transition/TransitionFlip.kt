@@ -149,27 +149,28 @@ object TransitionFlip : Transition() {
      * module and immediates as the leaf, entry point `fs_punch`, which binds nothing.
      */
     private val punchPipelines = FormatKeyed { format ->
-        val shaderModule = device.createShaderModule(
+        device.createShaderModule(
             GPUShaderModuleDescriptor(shaderSourceWGSL = GPUShaderSourceWGSL(code))
-        )
-        val zero = GPUBlendComponent(
-            srcFactor = BlendFactor.Zero,
-            dstFactor = BlendFactor.Zero,
-            operation = BlendOperation.Add
-        )
-        device.createRenderPipeline(
-            GPURenderPipelineDescriptor(
-                vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
-                fragment = GPUFragmentState(
-                    shaderModule, entryPoint = "fs_punch", targets = arrayOf(
-                        GPUColorTargetState(
-                            format = format, blend = GPUBlendState(color = zero, alpha = zero)
-                        )
-                    )
-                ),
-                primitive = GPUPrimitiveState(topology = TriangleList),
+        ).use { shaderModule ->
+            val zero = GPUBlendComponent(
+                srcFactor = BlendFactor.Zero,
+                dstFactor = BlendFactor.Zero,
+                operation = BlendOperation.Add
             )
-        )
+            device.createRenderPipeline(
+                GPURenderPipelineDescriptor(
+                    vertex = GPUVertexState(shaderModule, entryPoint = "vs_main"),
+                    fragment = GPUFragmentState(
+                        shaderModule, entryPoint = "fs_punch", targets = arrayOf(
+                            GPUColorTargetState(
+                                format = format, blend = GPUBlendState(color = zero, alpha = zero)
+                            )
+                        )
+                    ),
+                    primitive = GPUPrimitiveState(topology = TriangleList),
+                )
+            )
+        }
     }
 
     override fun render(
