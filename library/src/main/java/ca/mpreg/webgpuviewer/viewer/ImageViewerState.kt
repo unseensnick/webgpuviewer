@@ -324,7 +324,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
 
     var fetchPage: ((Int) -> ImagePage?)? = null
 
-    /** Once per outage, on the render dispatcher - see [FrameResult.Unavailable]. */
+    /** Once per outage on the surface owner's coroutine context (Main for the Compose viewers). */
     var onRenderUnavailable: ((String?) -> Unit)? = null
 
     var onPageChange: ((Int) -> Unit)? = null
@@ -436,8 +436,10 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     // Anything changed since the last frame, however many invalidates said so.
     private val dirty = AtomicBoolean(true)
 
+    private class Outage(val reason: String)
+
     @Volatile
-    private var reportedUnavailable: String? = null
+    private var reportedUnavailable: Outage? = null
 
     @Volatile
     private var retries = 0
@@ -515,9 +517,10 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
                     // checks availability and starts touching cached textures.
                     ErrorScopes.pump()
                     if (holdUntilFinal && held(snapshot)) return@launch
-                    handleFrameResult(renderer.render { encoder, texture ->
+                    val result = renderer.render { encoder, texture ->
                         renderSnapshot(encoder, texture, snapshot)
-                    })
+                    }
+                    handleFrameResult(result, this@coroutineScope)
                 } finally {
                     tiles.endFrame()
                     drawingFrame = false
@@ -526,7 +529,8 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
         }
     }
 
-    internal fun handleFrameResult(result: FrameResult) {
+    internal fun handleFrameResult(result: FrameResult, owner: CoroutineScope) {
+        if (!owner.isActive) return
         if (result == FrameResult.Drawn) {
             reportedUnavailable = null
             retries = 0
@@ -544,8 +548,13 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
             FrameResult.Retry -> "render retries exhausted"
             else -> renderer.surfaceFailure ?: "no render surface"
         }
-        if (reportedUnavailable != reason) {
-            reportedUnavailable = reason
+        if (reportedUnavailable?.reason == reason) return
+        val outage = Outage(reason)
+        reportedUnavailable = outage
+        // Acquisition may finish synchronously after Home. The surface can also be cancelled,
+        // replaced or recovered while this notification is queued behind UI callbacks.
+        owner.launch {
+            if (reportedUnavailable !== outage || !renderer.hasLiveSurface) return@launch
             Log.e("ImageViewerState", "Nothing can be drawn: $reason")
             onRenderUnavailable?.runCatching { invoke(reason) }
         }
@@ -746,6 +755,7 @@ open class ImageViewerState(var isVertical: Boolean = false, var isReversed: Boo
     }
 
     fun cleanup() {
+        reportedUnavailable = null
         animationJob?.cancel()
         onScreenPages = emptyList()
         // Held by an object that outlives this state, so it has to be dropped by hand - but only

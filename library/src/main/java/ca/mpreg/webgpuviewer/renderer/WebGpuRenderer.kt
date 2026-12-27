@@ -34,6 +34,8 @@ import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer.Companion.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -322,7 +324,10 @@ class WebGpuRenderer {
 
     private var scope: CoroutineScope? = null
 
+    @Volatile
     private var pendingSurface: Surface? = null
+
+    internal val hasLiveSurface get() = pendingSurface?.isValid == true
 
     @Volatile
     internal var surfaceFailure: String? = null
@@ -333,13 +338,13 @@ class WebGpuRenderer {
 
     @Synchronized
     fun init(scope: CoroutineScope, surface: Surface, width: Int, height: Int) {
+        pendingSurface = surface
         if (!isAvailable) {
             Log.w("WebGpuRenderer", "init called but WebGPU not available: $unavailableReason")
             return
         }
         this.scope = scope
         surfaceFailure = null
-        this.pendingSurface = surface
         this.width = width.coerceIn(0, MAX_SURFACE_DIMENSION)
         this.height = height.coerceIn(0, MAX_SURFACE_DIMENSION)
         createSurface()
@@ -372,7 +377,7 @@ class WebGpuRenderer {
         }
     }
 
-    private fun createSurface() {
+    private fun createSurface(recovering: Boolean = false) {
         if (surface != null) return
         val pending = pendingSurface ?: return
 
@@ -384,7 +389,7 @@ class WebGpuRenderer {
 
         val initSurface = initSurface@{
             // A cleanup queued first let [pending] go; a surface from it would leak.
-            if (!isAvailable || surface != null || pendingSurface !== pending) return@initSurface
+            if (!isAvailable || surface != null || pendingSurface !== pending || !pending.isValid) return@initSurface
             var created: GPUSurface? = null
             try {
                 window = windowFromSurface(pending)
@@ -397,9 +402,8 @@ class WebGpuRenderer {
                     // Before the first latch, so the swapchain is configured knowing
                     // whether float is even available.
                     Hdr.resolve(this, adapter)
-                    // No images exist yet, so a previous session's stranded retains can go
-                    // without discarding a live one.
-                    Hdr.resetContent()
+                    // Replacing only the GPU surface keeps this viewer's live HDR claims.
+                    if (!recovering) Hdr.resetContent()
                     Hdr.latchFrameFormat()
                     configure(
                         GPUSurfaceConfiguration(
@@ -426,7 +430,7 @@ class WebGpuRenderer {
             }
         }
 
-        onRenderThread(initSurface)
+        if (recovering) initSurface() else onRenderThread(initSurface)
     }
 
     suspend fun render(fn: suspend (GPUCommandEncoder, GPUTexture) -> Unit): FrameResult {
@@ -435,14 +439,18 @@ class WebGpuRenderer {
 
         mutex.withLock {
             if (!isAvailable) return FrameResult.Unavailable
-            // Only [init]/[resize] can build one, so a redraw alone accomplishes nothing.
+            currentCoroutineContext().ensureActive()
             // A stale surface from before a resize shrunk below this would otherwise still reach
             // getCurrentTexture - [createSurface]/[reconfigure] refuse to configure one this small.
             if (width < MIN_SURFACE_DIMENSION || height < MIN_SURFACE_DIMENSION) {
                 surfaceFailure = null
                 return FrameResult.Unavailable
             }
-            val surface = surface ?: return FrameResult.Unavailable
+            if (surface == null) {
+                if (!hasLiveSurface) return FrameResult.Unavailable
+                createSurface(recovering = true)
+            }
+            val surface = surface ?: return FrameResult.Retry
 
             // Between frames and under the lock - the only place a rebuild is safe.
             if (resizePending) {
@@ -475,6 +483,7 @@ class WebGpuRenderer {
                 return FrameResult.Retry
             }
 
+            if (!isAvailable) return FrameResult.Unavailable
             // A non-success status hands back a null texture, and every GPUTexture read goes
             // straight through its handle - so one segfaults rather than throws. Outdated means
             // a window resize under a frame already in flight.
@@ -484,21 +493,21 @@ class WebGpuRenderer {
                     "WebGpuRenderer",
                     "No surface texture: ${SurfaceGetCurrentTextureStatus.toString(current.status)}"
                 )
-                // Lost needs a new surface: park until one arrives.
                 if (texture.handle != 0L) texture.close()
                 if (current.status == SurfaceGetCurrentTextureStatus.Lost) {
-                    surfaceFailure = "render surface lost"
-                    return FrameResult.Unavailable
+                    return surfaceLost()
                 }
                 reconfigure(surface)
                 return FrameResult.Retry
             }
 
             val result = try {
+                currentCoroutineContext().ensureActive()
                 presentFrame {
                     val encoder = device.createCommandEncoder()
                     try {
                         fn(encoder, filters.beginFrame(texture))
+                        currentCoroutineContext().ensureActive()
                         if (!isAvailable) return FrameResult.Unavailable
                         filters.endFrame(encoder, texture)
                         encoder.submit()
@@ -554,6 +563,24 @@ class WebGpuRenderer {
         }
     }
 
+    /** Called under the render lock. A lost swapchain can be rebuilt on a live Android surface. */
+    internal fun surfaceLost(): FrameResult {
+        releaseSurface()
+        return if (hasLiveSurface) FrameResult.Retry else FrameResult.Unavailable
+    }
+
+    private fun releaseSurface() {
+        val old = surface
+        surface = null
+        try {
+            if (!deviceLost) old?.close()
+        } finally {
+            releaseWindow()
+            resizePending = false
+            surfaceFailure = null
+        }
+    }
+
     fun cleanup() {
         // Check if already on dispatcher thread to avoid deadlock
         val isOnDispatcherThread = Thread.currentThread().name == "WebGPU-Render-Thread"
@@ -562,15 +589,12 @@ class WebGpuRenderer {
             mutex.withLock {
                 // Once the device is lost there is nothing to free, and calling into its objects
                 // crashed in native code.
-                if (!deviceLost) {
-                    filters.cleanup()
-                    surface?.close()
-                }
-                surface = null
-                releaseWindow()
                 pendingSurface = null
-                surfaceFailure = null
-                resizePending = false
+                try {
+                    if (!deviceLost) filters.cleanup()
+                } finally {
+                    releaseSurface()
+                }
             }
         }
 

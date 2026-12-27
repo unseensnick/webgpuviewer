@@ -75,7 +75,7 @@ fn main() { levels = vec4<f32>(f32(hist[0])); }
         val side = TileRenderer.atlasSide(198, androidx.webgpu.TextureFormat.RGBA16Float)
         assertEquals(2560, side)
         for ((w, h) in listOf(1440 to 3200, 3200 to 1440, 2256 to 2504, 1080 to 2400)) {
-            val size = TileRenderer.fittingSize(side, w, h, 512)
+            val size = TileRenderer.fittingSize(side, w, h)
             assertTrue(TileRenderer.fits(side, w, h, size, 0))
         }
         assertTrue(!TileRenderer.fits(side, 1440, 3200, 512, 0))
@@ -84,7 +84,7 @@ fn main() { levels = vec4<f32>(f32(hist[0])); }
 
     @Test
     fun continuousPagesDoNotShareSlotsAcrossTheirBoundary() {
-        val size = TileRenderer.fittingSize(2560, 1440, 3200, 512, pages = 6)
+        val size = TileRenderer.fittingSize(2560, 1440, 3200, pages = 6)
         assertEquals(128, size)
         // Six 534px pages, centred horizontally. A row straddling pages is cut twice.
         val rows = (0 until 6).sumOf { i ->

@@ -1,9 +1,13 @@
 package ca.mpreg.webgpuviewer.viewer
 
+import android.graphics.SurfaceTexture
+import android.view.Surface
 import ca.mpreg.webgpuviewer.renderer.FrameResult
 import ca.mpreg.webgpuviewer.renderer.Hdr
 import ca.mpreg.webgpuviewer.renderer.Image
+import ca.mpreg.webgpuviewer.renderer.ImageFilterChain
 import ca.mpreg.webgpuviewer.renderer.ImageFilterWgsl
+import ca.mpreg.webgpuviewer.renderer.TileRenderer
 import ca.mpreg.webgpuviewer.renderer.WebGpuRenderer
 import ca.mpreg.webgpuviewer.renderer.presentFrame
 import java.util.concurrent.CountDownLatch
@@ -15,8 +19,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -110,20 +116,106 @@ class ViewerLifetimeTest {
         }
     }
 
+    // A real active filter freezes timestamp probes, so only the tiles actually cut can train
+    // the cost model. Drive the render-thread state directly without needing a GPU.
+    private fun hdrTiles(test: (TileRenderer) -> Unit) {
+        val tiles = TileRenderer {}
+        val chain = TileRenderer::class.java.getDeclaredField("imageChain")
+            .apply { isAccessible = true }.get(tiles) as ImageFilterChain
+        chain.filters = listOf(ImageFilterWgsl("""
+            //!HOOK MAIN
+            //!BIND HOOKED
+            //!COMPUTE 8 8
+            @group(0) @binding(0) var t: texture_2d<f32>;
+            @group(0) @binding(1) var o: texture_storage_2d<rgba16float, write>;
+            @compute @workgroup_size(8, 8)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {}
+        """.trimIndent()))
+        val format = Hdr::class.java.getDeclaredField("frameFormat").apply { isAccessible = true }
+        val oldFormat = format.getInt(null)
+        try {
+            format.setInt(null, androidx.webgpu.TextureFormat.RGBA16Float)
+            test(tiles)
+        } finally {
+            format.setInt(null, oldFormat)
+        }
+    }
+
     @Test
-    fun failedPresentationRetriesAndReportsOnlyOneOutageUntilSuccess() {
+    fun stagedTileSelectionTracksTheRenderedGrid() = hdrTiles { tiles ->
+        tiles.setViewport(1440, 3200)
+        repeat(16) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+        assertEquals(256, tiles.preferredTileSize)
+        assertEquals(10_000.0, tiles.estimatedNs(256, 0), 0.01)
+        repeat(6) { tiles.recordTileCost(tiles.preferredTileSize, 100_000_000.0) }
+        assertEquals(128, tiles.preferredTileSize)
+        // A queued 256px tile must still be billed at its own size.
+        assertEquals(20_008_000.0, tiles.estimatedNs(256, 0), 0.01)
+    }
+
+    @Test
+    fun scrollingAcrossHdrPageBoundariesKeepsTheGrid() = hdrTiles { tiles ->
+        val sizes = listOf(1, 2, 1, 6, 2, 1).map {
+            tiles.continuousPages = it
+            tiles.setViewport(1440, 3200)
+            repeat(8) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+            tiles.preferredTileSize
+        }
+        assertEquals(List(6) { 128 }, sizes)
+        // A different viewport can use larger tiles again.
+        tiles.setViewport(1080, 2400)
+        repeat(8) { tiles.recordTileCost(tiles.preferredTileSize, 10_000.0) }
+        assertEquals(256, tiles.preferredTileSize)
+    }
+
+    @Test
+    fun cancelledSurfaceDoesNotReportLateFailure() = runBlocking {
         val state = ImageViewerState()
+        var outages = 0
+        state.onRenderUnavailable = { outages++ }
+        val surface = Surface(SurfaceTexture(0))
+        state.renderer.init(this, surface, 64, 64)
+        assertEquals(FrameResult.Retry, state.renderer.surfaceLost())
+        launch {
+            // Acquisition can return synchronously after the surface coroutine is cancelled.
+            coroutineContext[Job]!!.cancel()
+            state.handleFrameResult(FrameResult.Unavailable, this)
+        }.join()
+        launch {
+            state.handleFrameResult(FrameResult.Unavailable, this)
+            coroutineContext[Job]!!.cancel()
+        }.join()
+        state.handleFrameResult(FrameResult.Drawn, this)
+        state.handleFrameResult(FrameResult.Unavailable, this)
+        state.handleFrameResult(FrameResult.Drawn, this)
+        yield()
+        state.handleFrameResult(FrameResult.Unavailable, this)
+        surface.release()
+        assertEquals(FrameResult.Unavailable, state.renderer.surfaceLost())
+        yield()
+        assertEquals(0, outages)
+    }
+
+    @Test
+    fun failedPresentationRetriesAndReportsOnlyOneOutageUntilSuccess() = runBlocking {
+        val state = ImageViewerState()
+        val surface = Surface(SurfaceTexture(0))
+        state.renderer.init(this, surface, 64, 64)
         var outages = 0
         state.onRenderUnavailable = { outages++ }
         val failed = presentFrame { error("submission failed") }
         assertEquals(FrameResult.Retry, failed)
-        state.handleFrameResult(failed)
+        state.handleFrameResult(failed, this)
+        yield()
         assertEquals(0, outages)
-        repeat(30) { state.handleFrameResult(failed) }
+        repeat(30) { state.handleFrameResult(failed, this) }
+        yield()
         assertEquals(1, outages)
-        state.handleFrameResult(presentFrame {})
-        state.handleFrameResult(presentFrame { throw OutOfMemoryError() })
+        state.handleFrameResult(presentFrame {}, this)
+        state.handleFrameResult(presentFrame { throw OutOfMemoryError() }, this)
+        yield()
         assertEquals(2, outages)
+        surface.release()
     }
 
     @Test(expected = CancellationException::class)

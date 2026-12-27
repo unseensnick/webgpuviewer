@@ -256,15 +256,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             return cols.toLong() * rows <= across.toLong() * across
         }
 
-        internal fun fittingSize(side: Int, width: Int, height: Int, preferred: Int, pages: Int = 1): Int {
-            for (ring in 1 downTo 0) {
-                for (index in TILE_SIZES.indices.reversed()) {
-                    val size = TILE_SIZES[index]
-                    if (size <= preferred && fits(side, width, height, size, ring, pages)) return size
-                }
-            }
-            return MIN_TILE_SIZE
-        }
+        internal fun fittingSize(side: Int, width: Int, height: Int, pages: Int = 1): Int =
+            TILE_SIZES.lastOrNull { fits(side, width, height, it, 0, pages) } ?: MIN_TILE_SIZE
 
         private const val MIN_CACHE_BYTES = 16 * 1024 * 1024
         private const val MAX_CACHE_BYTES = 64 * 1024 * 1024
@@ -503,20 +496,38 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
     private val availableSide get() = atlasOrNull?.side ?: atlasSide(budgetTiles(), Hdr.frameFormat)
 
-    // Read the live atlas only on the render thread. UI prefetch can use the preferred size.
-    var continuousPages = 1
-    private val gridSize get() =
-        fittingSize(availableSide, viewportWidth, viewportHeight, preferredTileSize, continuousPages)
+    // Zero for a paged viewer. A strip needs room for the next page before its edge arrives.
+    var continuousPages = 0
+    private var viewportSide = 0
+    private var reservedPages = 0
+    private var tileLimit = SLAB_SIZE
+
+    // The reserve can grow for short pages but never shrinks on a scroll. Re-cutting all the
+    // visible grids twice at every boundary discards the sharp tiles just when they are needed.
+    internal fun setViewport(width: Int, height: Int) {
+        val resized = width != viewportWidth || height != viewportHeight
+        viewportWidth = width
+        viewportHeight = height
+        val side = availableSide
+        val pages = if (continuousPages == 0) 1 else maxOf(2, continuousPages)
+        if (!resized && side == viewportSide && pages <= reservedPages) return
+        viewportSide = side
+        reservedPages = pages
+        tileLimit = fittingSize(side, width, height, pages)
+        if (preferredTileSize > tileLimit) {
+            preferredTileSize = tileLimit
+            climbedFrom = -1
+        }
+    }
 
     /**
      * The size grids are cut at from now on, chosen by [reconsiderTileSize] from measured cost.
      * A grid adopts it on its next draw, through the same wipe a scale change goes through, so
      * this never disturbs one mid-gesture.
      */
+    @Volatile
     var preferredTileSize = MIN_TILE_SIZE
-        set(value) {
-            field = value.coerceIn(MIN_TILE_SIZE, SLAB_SIZE)
-        }
+        private set
 
     /**
      * See [TilesFilterChain]. Tiles only: the live fast path ([RenderPage.renderFast]) a pan or
@@ -805,8 +816,6 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
     private fun sizeIndex(tileSize: Int) = TILE_SIZES.indexOf(tileSize)
 
-    private fun currentTileCostNs() = tileCostNs.getOrElse(sizeIndex(preferredTileSize)) { 0.0 }
-
     // One block's GPU time per entry of [BLOCK_SIZES], averaged like [tileCostNs]. Apart from tile
     // costs: block size is independent of tile size, so folded in it would shrink tiles for nothing.
     private val blockCostNs = DoubleArray(BLOCK_SIZES.size)
@@ -869,14 +878,14 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         }
     }
 
-    /** What [step] is expected to cost a batch; unmeasured, a [TILES_PER_BATCH_FALLBACK]th of one. */
-    private fun estimatedNs(step: Generated): Double {
+    /** Older queued grids can still be generating at their own size after a switch. */
+    internal fun estimatedNs(tileSize: Int, blockCount: Int): Double {
         val unmeasured = batchTargetNs / TILES_PER_BATCH_FALLBACK
         val blockCost = currentBlockCostNs()
-        if (step.blocks > 0 && blockCost <= 0.0) return unmeasured
-        val blocks = step.blocks * blockCost
-        if (!step.tile) return blocks
-        val tile = currentTileCostNs()
+        if (blockCount > 0 && blockCost <= 0.0) return unmeasured
+        val blocks = blockCount * blockCost
+        if (tileSize == 0) return blocks
+        val tile = tileCostNs[sizeIndex(tileSize)]
         return if (tile <= 0.0) unmeasured else tile + tileOverheadNs + blocks
     }
 
@@ -884,7 +893,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
      * Fold one timed tile into its size's average and re-pick [preferredTileSize]. A size outside
      * [TILE_SIZES] is left alone, since nothing here can compare it.
      */
-    private fun recordTileCost(tileSize: Int, sampleNs: Double) {
+    internal fun recordTileCost(tileSize: Int, sampleNs: Double) {
         val i = sizeIndex(tileSize)
         if (i < 0 || sampleNs <= 0.0) return
         tileCostNs[i] =
@@ -933,7 +942,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (staged || !timestampsSupported) {
             // Frozen comparison or not, a size must be able to climb back: a slow start would
             // otherwise pin the smallest.
-            if (current < TILE_SIZES.lastIndex && !climbFailed[current] &&
+            if (preferredTileSize < tileLimit && !climbFailed[current] &&
                 projectedUpNs(current) * TILE_SIZE_MARGIN < batchTargetNs
             ) {
                 switchTileSize(current + 1)
@@ -945,7 +954,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         var best = current
         var bestCost = costPerPixel(current)
         for (i in TILE_SIZES.indices) {
-            if (i == current || tileSamples[i] < TILE_SIZE_SAMPLES) continue
+            if (i == current || TILE_SIZES[i] > tileLimit || tileSamples[i] < TILE_SIZE_SAMPLES) continue
             if (totalTileCostNs(i) > batchTargetNs) continue
             val cost = costPerPixel(i)
             if (cost * TILE_SIZE_MARGIN < bestCost) {
@@ -1189,7 +1198,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
 
     private fun newGrid(page: ImagePage.ImageSingle, pageScale: Float) =
-        PageTiles(pageScale, page, gridSize)
+        PageTiles(pageScale, page, preferredTileSize)
 
     /**
      * Release the grid longest without a draw, to get whole slabs back. Never one on screen: its
@@ -1837,7 +1846,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         val st = pages[page] ?: return null
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
         if (st.contentVersion != versionOf(page) || st.scale != a.pageScale ||
-            st.tileSize != gridSize
+            st.tileSize != preferredTileSize
         ) return emptySet()
         val gp = gridPlacement(
             page, dst.width, dst.height, a.anchorX, a.anchorY, 0f, a.pageScale, st.tileSize
@@ -1868,20 +1877,19 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         if (page.destroyed || !page.highQuality || !enabled) return
         if (!page.hasUploadedImage) return
 
-        viewportWidth = dst.width
-        viewportHeight = dst.height
+        setViewport(dst.width, dst.height)
 
         val a = pagedAnchor(page, dst.width, dst.height, 0f, 0f, 1f)
         val st = pages.getOrPut(page) { newGrid(page, a.pageScale) }
 
         val version = versionOf(page)
-        if (st.scale != a.pageScale || st.tileSize != gridSize ||
+        if (st.scale != a.pageScale || st.tileSize != preferredTileSize ||
             st.contentVersion != version
         ) {
             releaseTiles(st)
             st.pending.clear()
             st.scale = a.pageScale
-            st.tileSize = gridSize
+            st.tileSize = preferredTileSize
             st.contentVersion = version
             st.atCapacity = false
         }
@@ -2094,8 +2102,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // Unlike drawGridForFullPage, nothing else on this path reports the draw to Hdr.
         page.currentImage?.let { if (it.isHdr) Hdr.noteHdrDrawn(it, it.hdrHeadroom) }
 
-        viewportWidth = dstWidth
-        viewportHeight = dstHeight
+        setViewport(dstWidth, dstHeight)
 
         val st = pages.getOrPut(page) { newGrid(page, pageScale) }
 
@@ -2113,7 +2120,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
 
         val version = versionOf(page)
         if (st.scale != pageScale || st.centerYOffset != centerYOffset ||
-            st.tileSize != gridSize || st.contentVersion != version
+            st.tileSize != preferredTileSize || st.contentVersion != version
         ) {
             // A changed centerYOffset at fixed scale means a placeholder corrected its guessed
             // height - invalidate the same way a scale change does. A changed preferred size
@@ -2126,7 +2133,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
             }
             st.pending.clear()
             st.scale = pageScale
-            st.tileSize = gridSize
+            st.tileSize = preferredTileSize
             st.contentVersion = version
             st.atCapacity = false
             st.stable = false
@@ -2424,7 +2431,8 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // the wrong thing anyway: it renders the plain way, with no sampler in the middle.
         if (staged) return null
         val index = TILE_SIZES.indices.firstOrNull {
-            TILE_SIZES[it] != preferredTileSize && tileSamples[it] < TILE_SIZE_SAMPLES &&
+            TILE_SIZES[it] <= tileLimit && TILE_SIZES[it] != preferredTileSize &&
+                    tileSamples[it] < TILE_SIZE_SAMPLES &&
                     probeAttempts[it] < 2 * TILE_SIZE_SAMPLES
         } ?: return null
         val tileSize = TILE_SIZES[index]
@@ -2565,10 +2573,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
                                 step.job?.let { measurements.add(it) }
                                 // Tiles without blocks only: a no-op would drag the average to
                                 // nothing, and block encoding isn't per tile.
-                                if (step.tile && step.blocks == 0) {
+                                if (step.tileSize != 0 && step.blocks == 0) {
                                     recordTileOverhead((System.nanoTime() - started).toDouble())
                                 }
-                                spentNs += estimatedNs(step)
+                                spentNs += estimatedNs(step.tileSize, step.blocks)
                             }
                             generated++
                             // A turn blits prewarmed tiles, so its pages count. Only if it landed:
@@ -2686,10 +2694,10 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
     }
 
     /**
-     * What one worker step submitted: a [tile], or only image filter blocks for one. [job] is its
+     * [tileSize] is zero for a step that only submits image filter blocks. [job] is its
      * timing, null without timestamps.
      */
-    private class Generated(val job: Job?, val tile: Boolean, val blocks: Int)
+    private class Generated(val job: Job?, val tileSize: Int, val blocks: Int)
 
     /**
      * Generate [st]'s tile at ([tx], [ty]) right now if it isn't already cached. Null if nothing
@@ -2879,7 +2887,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         // A tile not encoded - already cut, or no atlas room - filled none of them.
         commits.forEach { it() }
         val submitted = st.tiles[key(tx, ty)] !== before
-        return if (submitted) Generated(job, true, encoded) else null
+        return if (submitted) Generated(job, ts, encoded) else null
     }
 
     private fun missingBlocks(levels: ImageLevels.Ready) =
@@ -2960,7 +2968,7 @@ internal class TileRenderer(private val invalidate: () -> Unit) {
         } else {
             null
         }
-        return Generated(job, false, made)
+        return Generated(job, 0, made)
     }
 
     /**
